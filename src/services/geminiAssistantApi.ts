@@ -1,4 +1,5 @@
 import { getSupabaseClient, isSupabaseConfigured } from "../lib/supabaseClient";
+import { isDemoMode } from "../lib/demoMode";
 import { validateSchoolEntry } from "../lib/geminiSchoolGeneratorEngine";
 import type { SchoolEntry } from "../data/schoolsData";
 import type { PitchTone } from "../types";
@@ -27,6 +28,14 @@ export interface GeminiSchoolResponse {
 export async function generateRecruitingOutreachDraft(
   payload: GeminiOutreachRequest,
 ): Promise<GeminiOutreachResponse> {
+  if (isDemoMode()) {
+    return {
+      draft:
+        `DEMO DATA — canned outreach draft (no AI call made). ` +
+        `Coach ${payload.coachName}, ${payload.athleteName} (${payload.position}, ` +
+        `${payload.starRating}-star, ${payload.originState}) is interested in ${payload.programName}.`,
+    };
+  }
   if (!isSupabaseConfigured()) {
     throw new Error("Supabase is not configured. Cannot invoke gemini-assistant.");
   }

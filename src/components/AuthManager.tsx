@@ -5,6 +5,7 @@
 import React, { useEffect, useId, useState } from "react";
 import type { Session, User } from "@supabase/supabase-js";
 import { isSupabaseConfigured, supabase } from "../lib/supabaseClient";
+import { isDemoMode } from "../lib/demoMode";
 import { KeyRound, Loader2, LogIn, LogOut, ShieldCheck, UserRound } from "lucide-react";
 
 interface TestCredential {
@@ -48,6 +49,13 @@ export const AuthManager: React.FC = () => {
   const errorId = useId();
 
   useEffect(() => {
+    if (isDemoMode()) {
+      // Demo session: no real auth, no Supabase call.
+      setInfoMessage("DEMO MODE — signed in as demo coach. No real account or data.");
+      setViewState("signed_in");
+      return;
+    }
+
     if (!isSupabaseConfigured()) {
       setViewState("misconfigured");
       return;
@@ -165,6 +173,12 @@ export const AuthManager: React.FC = () => {
         >
           Set <code className="font-mono text-xs mx-1">VITE_SUPABASE_URL</code> and{" "}
           <code className="font-mono text-xs mx-1">VITE_SUPABASE_ANON_KEY</code> to enable auth.
+        </div>
+      )}
+
+      {viewState === "signed_in" && !user && isDemoMode() && (
+        <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-sm text-amber-200 min-h-[120px] flex items-center" role="status">
+          DEMO MODE — demo coach session (school demo-fbs-alabama). No real account, JWT, or data.
         </div>
       )}
 

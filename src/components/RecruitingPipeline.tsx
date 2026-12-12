@@ -13,6 +13,7 @@ import {
   updatePipelineOfferStage,
 } from "../services/schoolsApi";
 import { isSupabaseConfigured } from "../lib/supabaseClient";
+import { DEMO_SCHOOL_ID, isDemoMode } from "../lib/demoMode";
 import { resolveCoachSchoolIdFromSession } from "../lib/coachSession";
 import {
   AlertTriangle,
@@ -87,7 +88,7 @@ export const RecruitingPipeline: React.FC<{ schoolId?: string }> = ({
     setErrorMessage(null);
     setActionError(null);
 
-    if (!isSupabaseConfigured()) {
+    if (!isSupabaseConfigured() && !isDemoMode()) {
       setLoadState("error");
       setErrorMessage(
         "Supabase is not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY.",
@@ -98,7 +99,7 @@ export const RecruitingPipeline: React.FC<{ schoolId?: string }> = ({
 
     const schoolId =
       schoolIdProp?.trim() ||
-      (await resolveCoachSchoolIdFromSession());
+      (isDemoMode() ? DEMO_SCHOOL_ID : await resolveCoachSchoolIdFromSession());
 
     if (!schoolId) {
       setResolvedSchoolId(null);

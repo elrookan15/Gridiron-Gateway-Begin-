@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { fetchSchools, fetchCoaches } from "../services/schoolsApi";
 import { isSupabaseConfigured } from "../lib/supabaseClient";
+import { isDemoMode } from "../lib/demoMode";
 import {
   mapDatabaseSchoolToGatewayCard,
   type GatewaySchoolCard,
@@ -516,7 +517,7 @@ export const GridironGatewayDashboard: React.FC = () => {
   const loadDirectory = useCallback(async () => {
     setDirectoryLoadState("loading");
     setDirectoryError(null);
-    if (!isSupabaseConfigured()) {
+    if (!isSupabaseConfigured() && !isDemoMode()) {
       setDirectorySchools([]);
       setDirectoryLoadState("error");
       setDirectoryError(

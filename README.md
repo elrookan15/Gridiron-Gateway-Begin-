@@ -14,6 +14,56 @@ Synthesizing verified game film, composite prospect intelligence, sports IQ diag
 > **Full product manual, feature-by-feature instructions, and codebase map:** [`docs/GRIDIRON_GATEWAY_OVERVIEW.md`](docs/GRIDIRON_GATEWAY_OVERVIEW.md)  
 > **Live SPA / RLS spec:** [`docs/dashboard-spec.md`](docs/dashboard-spec.md)
 
+
+---
+
+## 🧪 Test in 10 Minutes
+
+Two ways to reach a working app. **Demo mode** needs zero secrets; **seeded test DB** exercises the real Supabase paths.
+
+### Option A — Demo mode (fastest, no database)
+
+```bash
+npm install
+VITE_DEMO_MODE=true npm run dev
+```
+
+Every wired tab (Schools, Coaches, Top 250, Transfer Portal, Compliance, Recruiting Pipeline, Parent Consent, Command Center, AI Assistant) renders from bundled **fictional** fixtures under a persistent **DEMO DATA** banner. Nothing is persisted; consent/AI responses are canned and labeled. Never enable `VITE_DEMO_MODE` in production.
+
+### Option B — Seeded test Supabase project
+
+1. Create a **test** Supabase project (never production) and apply `schema.production.sql` + `supabase/migrations/`.
+2. Seed labeled sample data: paste `supabase/seed.sql` into the SQL editor (idempotent; schema-guarded sections skip with a NOTICE). Local CLI users get it via `supabase db reset`.
+3. Create the 3 test users (coach / compliance / recruit, claims stamped):
+
+   ```bash
+   SUPABASE_URL=https://YOUR_TEST_REF.supabase.co \
+   SUPABASE_SERVICE_ROLE_KEY=... \
+   TEST_USER_PASSWORD='choose-a-test-only-password' \
+     npm run ops:create-test-users
+   ```
+
+   Sign in via the Coach Auth Manager as `coach@test.gridiron.invalid` (school `demo-fbs-alabama`) to test the Recruiting Pipeline Kanban.
+4. Minimal env for the SPA (`.env.local`):
+
+   ```bash
+   VITE_SUPABASE_URL=https://YOUR_TEST_REF.supabase.co
+   VITE_SUPABASE_ANON_KEY=your-anon-or-publishable-key
+   ```
+
+   Everything else in `.env.example` (Gemini, Stripe, CFBD, webhooks) is optional for tab testing.
+5. `npm run dev`
+
+> Known schema conflict: `scholarship_offers.school_id` is UUID/MVP-shaped in `schema.sql` while the pipeline + JWT claim use production VARCHAR school ids, so seed.sql skips pipeline offers on UUID-shaped tables (NOTICE explains). Use demo mode for the Kanban until offers migrate.
+
+### Verify
+
+```bash
+npm run lint            # tsc --noEmit
+npm run test:demo-mode  # demo fixtures serve every wired tab, labeled
+npm run build           # production build
+```
+
 ---
 
 ## 📋 Table of Contents

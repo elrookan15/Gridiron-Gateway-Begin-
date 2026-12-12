@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { ArrowRightLeft, Clock, GraduationCap, Search } from "lucide-react";
 
 import { isSupabaseConfigured } from "../lib/supabaseClient";
+import { isDemoMode } from "../lib/demoMode";
 import { getTransferPortalAthletes } from "../services/transferPortalApi";
 import type { PortalStatus, TransferPortalAthlete } from "../types";
 
@@ -38,7 +39,7 @@ export const TransferPortalModule: React.FC = () => {
     let isMounted = true;
 
     const fetchPortalData = async () => {
-      if (!isSupabaseConfigured()) {
+      if (!isSupabaseConfigured() && !isDemoMode()) {
         if (isMounted) {
           setTransfers([]);
           setLoading(false);

@@ -2,6 +2,7 @@ import React, { useMemo, useState } from "react";
 import { Bot, Copy, GraduationCap, Loader2, Mail, Sparkles, Target, Trophy } from "lucide-react";
 
 import { isSupabaseConfigured } from "../lib/supabaseClient";
+import { isDemoMode } from "../lib/demoMode";
 import { generateRecruitingOutreachDraft } from "../services/geminiAssistantApi";
 import type { AthleteProfile, PitchTone } from "../types";
 
@@ -55,7 +56,7 @@ export const AIRecruitingAssistant: React.FC<AIRecruitingAssistantProps> = ({ at
     setErrorMessage(null);
     setCopied(false);
 
-    if (!isSupabaseConfigured()) {
+    if (!isSupabaseConfigured() && !isDemoMode()) {
       setErrorMessage("Supabase is not configured. Gemini stays off the browser.");
       setIsGenerating(false);
       return;

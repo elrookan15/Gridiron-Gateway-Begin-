@@ -3,6 +3,7 @@ import type { SchoolEntry as GeminiSchoolEntry } from "../data/schoolsData";
 import { CollegeDivision } from "../types";
 import { fetchSchools } from "../services/schoolsApi";
 import { isSupabaseConfigured } from "../lib/supabaseClient";
+import { isDemoMode } from "../lib/demoMode";
 import {
   mapDatabaseSchoolToDirectoryCard,
   type DirectorySchoolCard,
@@ -95,7 +96,7 @@ export const SchoolsDirectory: React.FC<SchoolsDirectoryProps> = ({
     setLoadState("loading");
     setErrorMessage(null);
 
-    if (!isSupabaseConfigured()) {
+    if (!isSupabaseConfigured() && !isDemoMode()) {
       setSchools([]);
       setLoadState("error");
       setErrorMessage(

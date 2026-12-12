@@ -1,5 +1,7 @@
 import type { PortalStatus, TransferPortalAthlete, TransferType } from "../types";
 import { getSupabaseClient, isSupabaseConfigured } from "../lib/supabaseClient";
+import { isDemoMode } from "../lib/demoMode";
+import { DEMO_TRANSFERS } from "../data/demoFixtures";
 
 interface TransferPortalRow {
   id: string;
@@ -49,6 +51,9 @@ function mapTransferPortalRow(row: TransferPortalRow): TransferPortalAthlete {
 }
 
 export async function getTransferPortalAthletes(): Promise<TransferPortalAthlete[]> {
+  if (isDemoMode()) {
+    return [...DEMO_TRANSFERS];
+  }
   if (!isSupabaseConfigured()) {
     return [];
   }
@@ -72,6 +77,9 @@ export async function getTransferPortalAthletes(): Promise<TransferPortalAthlete
 /** Server-authoritative portal lock for RallySafe — never trust a client flag. */
 export async function isAthleteActiveInTransferPortal(athleteId: string): Promise<boolean> {
   const id = athleteId.trim();
+  if (isDemoMode()) {
+    return DEMO_TRANSFERS.some((t) => t.athleteId === id && t.status === "ACTIVE");
+  }
   if (!id || !isSupabaseConfigured()) {
     return false;
   }
