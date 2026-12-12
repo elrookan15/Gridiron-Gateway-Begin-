@@ -557,7 +557,7 @@ CREATE POLICY "Lock out client-side deletes on audit logs"
 -- 4. SEED DATA FOR ALL NCAA, NAIA, JUCO, AND PREP FOOTBALL TEAMS
 -- -----------------------------------------------------------------------------
 
-INSERT INTO schools (
+INSERT INTO schools_mvp_archive (
     id, name, mascot, city, state, division, conference, primary_recruiting_email, coaching_phone, top_majors, program_highlights, logo_url
 ) VALUES 
 -- =========================================================================
