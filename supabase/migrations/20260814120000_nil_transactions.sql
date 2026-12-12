@@ -51,24 +51,41 @@ CREATE TYPE public.clearinghouse_status_enum AS ENUM (
 );
 
 -- 2. Generate the Transactions Table
-CREATE TABLE public.nil_transactions (
-    id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
-    athlete_id UUID NOT NULL REFERENCES public.athlete_profiles(id) ON DELETE CASCADE,
-    sponsor_name TEXT NOT NULL,
-    -- Financials strictly stored in integer-cents to prevent IEEE 754 precision loss
-    deal_amount_cents INTEGER NOT NULL CHECK (deal_amount_cents >= 0),
-    clearinghouse_status public.clearinghouse_status_enum DEFAULT 'PENDING' NOT NULL,
-    payout_released BOOLEAN DEFAULT FALSE NOT NULL,
-    vbp_notes TEXT, -- Audit trail for Valid Business Purpose (VBP) / Range of Compensation (RoC)
-    created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
-    updated_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
-
-    -- 3. THE FAIL-CLOSED CONSTRAINT: The database physically rejects any update
-    -- attempting to release funds if the deal is not cleared.
-    CONSTRAINT enforce_cleared_payout CHECK (
-        (payout_released = FALSE) OR (clearinghouse_status = 'CLEARED')
-    )
-);
+-- Shape-adaptive athlete FK: production lean athlete_profiles(athlete_id VARCHAR)
+-- vs MVP dossier athlete_profiles(user_id UUID, id added above). App code treats
+-- athlete ids as strings (nilTransactionsApi.ts); production schema wins on fresh
+-- builds, MVP behavior is preserved where that shape already exists.
+DO $$
+DECLARE
+  athlete_fk TEXT;
+BEGIN
+  IF EXISTS (SELECT 1 FROM information_schema.columns
+             WHERE table_schema='public' AND table_name='athlete_profiles'
+               AND column_name='athlete_id') THEN
+    athlete_fk := 'athlete_id VARCHAR(100) NOT NULL REFERENCES public.athlete_profiles(athlete_id) ON DELETE CASCADE';
+  ELSIF EXISTS (SELECT 1 FROM information_schema.columns
+                WHERE table_schema='public' AND table_name='athlete_profiles'
+                  AND column_name='id') THEN
+    athlete_fk := 'athlete_id UUID NOT NULL REFERENCES public.athlete_profiles(id) ON DELETE CASCADE';
+  ELSE
+    RAISE EXCEPTION 'athlete_profiles missing or unrecognized shape; apply schema.production.sql (or MVP schema.sql) before migrations';
+  END IF;
+  EXECUTE format($ddl$
+    CREATE TABLE public.nil_transactions (
+        id UUID DEFAULT gen_random_uuid() PRIMARY KEY,
+        %s,
+        sponsor_name TEXT NOT NULL,
+        deal_amount_cents INTEGER NOT NULL CHECK (deal_amount_cents >= 0),
+        clearinghouse_status public.clearinghouse_status_enum DEFAULT 'PENDING' NOT NULL,
+        payout_released BOOLEAN DEFAULT FALSE NOT NULL,
+        vbp_notes TEXT,
+        created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+        updated_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+        CONSTRAINT enforce_cleared_payout CHECK (
+            (payout_released = FALSE) OR (clearinghouse_status = 'CLEARED')
+        )
+    )$ddl$, athlete_fk);
+END $$;
 
 -- 4. Enable Row Level Security (RLS)
 ALTER TABLE public.nil_transactions ENABLE ROW LEVEL SECURITY;
@@ -88,17 +105,28 @@ CREATE TRIGGER update_nil_transactions_modtime
     FOR EACH ROW
     EXECUTE FUNCTION update_nil_modified_column();
 
--- 6. RLS Policy: Athletes can strictly read ONLY their own transactions
-CREATE POLICY "Athletes can view own nil transactions"
-    ON public.nil_transactions
-    FOR SELECT
-    USING (
-        auth.uid() = (
-            SELECT user_id
-            FROM public.athlete_profiles
-            WHERE id = nil_transactions.athlete_id
-        )
-    );
+-- 6. RLS Policy: Athletes can strictly read ONLY their own transactions.
+-- Lean production shape has no auth-user mapping column, so athlete self-read
+-- fails closed (compliance/service policy below still applies) until an
+-- athlete<->auth link exists. MVP shape keeps the original user_id check.
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM information_schema.columns
+             WHERE table_schema='public' AND table_name='athlete_profiles'
+               AND column_name='user_id') THEN
+    EXECUTE $pol$
+      CREATE POLICY "Athletes can view own nil transactions"
+          ON public.nil_transactions FOR SELECT
+          USING (auth.uid() = (SELECT user_id FROM public.athlete_profiles
+                               WHERE id = nil_transactions.athlete_id))
+    $pol$;
+  ELSE
+    EXECUTE $pol$
+      CREATE POLICY "Athletes can view own nil transactions"
+          ON public.nil_transactions FOR SELECT USING (false)
+    $pol$;
+  END IF;
+END $$;
 
 -- 7. RLS Policy: Only authenticated compliance officers or secure edge functions can manipulate escrow state
 CREATE POLICY "Strict Compliance & Service Role Escrow Management"
