@@ -10,6 +10,8 @@ import {
 
 import { COMPLIANCE_AUDIT_LEDGER, getCurrentNcaaPeriod } from "../complianceEngine";
 import { isSupabaseConfigured, supabase } from "../lib/supabaseClient";
+import { isDemoMode } from "../lib/demoMode";
+import { DEMO_COMPLIANCE_LOGS } from "../data/demoFixtures";
 import type { ClearanceStatus, ComplianceAuditLog, NcaaRecruitingPeriod } from "../types";
 
 interface CommunicationAuditRow {
@@ -76,6 +78,14 @@ export const ComplianceDashboard: React.FC = () => {
 
     const loadLogs = async () => {
       const localLedger = [...COMPLIANCE_AUDIT_LEDGER];
+
+      if (isDemoMode()) {
+        if (isMounted) {
+          setAuditLogs([...DEMO_COMPLIANCE_LOGS]);
+          setLoading(false);
+        }
+        return;
+      }
 
       if (!isSupabaseConfigured()) {
         if (isMounted) {

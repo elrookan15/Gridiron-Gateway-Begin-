@@ -22,6 +22,7 @@ import { ComplianceDashboard } from "./components/ComplianceDashboard";
 import { AthleteDossier } from "./components/AthleteDossier";
 import { GridironGatewayDashboard } from "./components/GridironGatewayDashboard";
 import { SourceControlPanel } from "./components/SourceControlPanel";
+import { DemoDataBanner } from "./components/DemoDataBanner";
 
 export function App() {
   const [profile, setProfile] = useState<AthleteProfile>(INITIAL_ATHLETE_PROFILE);
@@ -60,6 +61,8 @@ export function App() {
         ? "light-theme bg-slate-50 text-slate-900 selection:bg-emerald-500 selection:text-slate-950"
         : "bg-slate-950 text-slate-100 selection:bg-emerald-500 selection:text-slate-950"
     }`}>
+      <DemoDataBanner />
+
       {/* Top Navbar */}
       <Navbar
         activeTab={activeTab}

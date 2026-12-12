@@ -6,6 +6,7 @@ import {
   type LeaderboardRecruit,
 } from "../services/schoolsApi";
 import { isSupabaseConfigured } from "../lib/supabaseClient";
+import { isDemoMode } from "../lib/demoMode";
 import type { DatabaseSchool } from "../types";
 import {
   Search,
@@ -83,7 +84,7 @@ export const LeaderboardTop250: React.FC = () => {
     setLoadState("loading");
     setErrorMessage(null);
 
-    if (!isSupabaseConfigured()) {
+    if (!isSupabaseConfigured() && !isDemoMode()) {
       setLoadState("error");
       setErrorMessage(
         "Supabase is not configured. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to enable live Top 250 data.",

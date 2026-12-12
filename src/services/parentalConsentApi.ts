@@ -1,6 +1,7 @@
 import type { GuardianRelationship, ParentConsentRecord } from "../types";
 import { bindConsentAthleteIdToSession } from "../lib/parentalConsentBind";
 import { getSupabaseClient, isSupabaseConfigured } from "../lib/supabaseClient";
+import { isDemoMode } from "../lib/demoMode";
 
 export { bindConsentAthleteIdToSession } from "../lib/parentalConsentBind";
 
@@ -68,6 +69,27 @@ function mapParentalConsent(row: ParentalConsentRow): ParentConsentRecord {
 export async function submitParentalConsent(
   input: ParentalConsentSubmitInput,
 ): Promise<ParentConsentRecord> {
+  if (isDemoMode()) {
+    // DEMO ONLY: validates payload shape, records nothing, grants nothing.
+    if (!isParentalConsentPayloadValid(input)) {
+      throw new Error("Consent payload is incomplete. All legal acknowledgments are required.");
+    }
+    return {
+      consentId: "demo-consent-not-recorded",
+      athleteId: input.athleteId.trim(),
+      guardianName: input.parentName.trim(),
+      guardianEmail: input.parentEmail.trim().toLowerCase(),
+      relationship: input.relationship,
+      coppaConsent: true,
+      messagingConsent: true,
+      biometricConsent: true,
+      digitalSignature: input.digitalSignature.trim(),
+      safetyStatus: "CONSENT_GRANTED",
+      milestoneDisclosuresAgreed: true,
+      coppaFerpaWaived: true,
+      signatureTimestamp: new Date().toISOString(),
+    };
+  }
   if (!isSupabaseConfigured()) {
     throw new Error("Database connection missing. Cannot record legal consent.");
   }

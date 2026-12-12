@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { CollegeCoachProfile, Position } from "../types";
 import { fetchCoaches } from "../services/schoolsApi";
 import { isSupabaseConfigured } from "../lib/supabaseClient";
+import { isDemoMode } from "../lib/demoMode";
 import { mapDirectoryCoachToProfile } from "../lib/directoryMappers";
 import {
   Users,
@@ -45,7 +46,7 @@ export const CoachesDirectory: React.FC = () => {
   const loadLiveCoaches = useCallback(async () => {
     setLoadState("loading");
     setErrorMessage(null);
-    if (!isSupabaseConfigured()) {
+    if (!isSupabaseConfigured() && !isDemoMode()) {
       setCoaches([]);
       setLoadState("error");
       setErrorMessage(

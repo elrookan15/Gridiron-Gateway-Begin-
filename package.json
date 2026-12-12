@@ -12,7 +12,6 @@
     "lint": "tsc --noEmit",
     "test:compliance": "tsx scripts/runComplianceTests.ts",
     "test:ncaa-auditor-asp": "npm --prefix packages/ncaa-recruiting-auditor test",
-
     "test:rallysafe": "tsx src/rallySafeClearinghouseTestSuite.ts",
     "test:capgm": "tsx src/capGmTestSuite.ts",
     "test:parental-consent": "tsx src/parentalConsentTestSuite.ts",
@@ -35,7 +34,9 @@
     "ingest:sidearm": "tsx scripts/ingestion/sidearmStaffScraper.ts",
     "ingest:juco-csv": "tsx scripts/ingestion/jucoPrepCsvImport.ts data/ingestion/templates/juco_prep_programs.template.csv",
     "ingest:monthly": "tsx scripts/ingestion/runMonthlyPipeline.ts",
-    "ops:stamp-coach-claims": "tsx scripts/ops/stampCoachClaims.ts"
+    "ops:stamp-coach-claims": "tsx scripts/ops/stampCoachClaims.ts",
+    "test:demo-mode": "VITE_DEMO_MODE=true tsx src/demoModeTestSuite.ts",
+    "ops:create-test-users": "tsx scripts/ops/createTestUsers.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

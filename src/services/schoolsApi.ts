@@ -16,6 +16,13 @@ import {
 } from "../types";
 import type { DirectoryCoachJoined } from "../lib/directoryMappers";
 import { getSupabaseClient, isSupabaseConfigured } from "../lib/supabaseClient";
+import { isDemoMode } from "../lib/demoMode";
+import {
+  DEMO_ATHLETES,
+  DEMO_COACHES,
+  DEMO_PIPELINE_OFFERS,
+  DEMO_SCHOOLS,
+} from "../data/demoFixtures";
 
 export type { AthleteFullProfile };
 
@@ -295,6 +302,21 @@ function toLeaderboardRecruit(
 }
 
 export async function fetchSchools(options: FetchSchoolsOptions = {}): Promise<DatabaseSchool[]> {
+  if (isDemoMode()) {
+    let rows = [...DEMO_SCHOOLS];
+    if (options.tier) rows = rows.filter((r) => r.tier === options.tier);
+    if (options.state && options.state !== "ALL") rows = rows.filter((r) => r.state === options.state);
+    if (options.search?.trim()) {
+      const q = options.search.trim().toLowerCase();
+      rows = rows.filter((r) =>
+        [r.institutionName, r.abbreviation ?? "", r.conference ?? ""]
+          .join(" ").toLowerCase().includes(q),
+      );
+    }
+    return typeof options.limit === "number" && options.limit > 0
+      ? rows.slice(0, options.limit)
+      : rows;
+  }
   if (!isSupabaseConfigured()) {
     throw new Error("Supabase is not configured (VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY).");
   }
@@ -338,6 +360,17 @@ export async function fetchSchools(options: FetchSchoolsOptions = {}): Promise<D
 export async function fetchCoaches(
   options: FetchCoachesOptions = {},
 ): Promise<DirectoryCoachJoined[]> {
+  if (isDemoMode()) {
+    let rows = [...DEMO_COACHES];
+    if (options.schoolId?.trim()) rows = rows.filter((r) => r.schoolId === options.schoolId?.trim());
+    if (options.search?.trim()) {
+      const q = options.search.trim().toLowerCase();
+      rows = rows.filter((r) => `${r.fullName} ${r.title}`.toLowerCase().includes(q));
+    }
+    return typeof options.limit === "number" && options.limit > 0
+      ? rows.slice(0, options.limit)
+      : rows;
+  }
   if (!isSupabaseConfigured()) {
     throw new Error("Supabase is not configured (VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY).");
   }
@@ -385,6 +418,9 @@ export function toDatabaseCoach(joined: DirectoryCoachJoined): DatabaseCoach {
 }
 
 export async function fetchAthleteProfiles(): Promise<DatabaseAthleteProfile[]> {
+  if (isDemoMode()) {
+    return [...DEMO_ATHLETES].sort((a, b) => b.starRating - a.starRating);
+  }
   if (!isSupabaseConfigured()) {
     throw new Error("Supabase is not configured (VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY).");
   }
@@ -655,6 +691,10 @@ export async function getPipelineOffers(schoolId: string): Promise<PipelineOffer
     throw new Error("getPipelineOffers: schoolId is required.");
   }
 
+  if (isDemoMode()) {
+    return DEMO_PIPELINE_OFFERS.filter((o) => o.schoolId === schoolId.trim());
+  }
+
   if (!isSupabaseConfigured()) {
     throw new Error("Supabase is not configured (VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY).");
   }
@@ -727,6 +767,10 @@ export async function updatePipelineOfferStage(
   offerId: string,
   stage: RecruitingPipelineStage,
 ): Promise<void> {
+  if (isDemoMode()) {
+    // Demo stage moves are local-only; nothing is persisted.
+    return;
+  }
   if (!isSupabaseConfigured()) {
     throw new Error("Supabase is not configured.");
   }

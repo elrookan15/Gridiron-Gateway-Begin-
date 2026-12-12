@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { AlertTriangle, CheckCircle2, FileSignature, Loader2, Shield } from "lucide-react";
 
 import { isSupabaseConfigured, supabase } from "../lib/supabaseClient";
+import { isDemoMode } from "../lib/demoMode";
 import { bindConsentAthleteIdToSession } from "../lib/parentalConsentBind";
 import {
   isParentalConsentPayloadValid,
@@ -68,7 +69,7 @@ export const ParentConsentPortal: React.FC<ParentConsentPortalProps> = ({
     setSubmitStatus("IDLE");
     setErrorMessage(null);
 
-    if (!isSupabaseConfigured()) {
+    if (!isSupabaseConfigured() && !isDemoMode()) {
       setErrorMessage("Database connection missing. Cannot record legal consent.");
       setSubmitStatus("ERROR");
       setIsSubmitting(false);
@@ -76,7 +77,9 @@ export const ParentConsentPortal: React.FC<ParentConsentPortalProps> = ({
     }
 
     try {
-      const { data: sessionData } = await supabase.auth.getUser();
+      const sessionData = isDemoMode()
+        ? { user: null }
+        : (await supabase.auth.getUser()).data;
       const resolvedAthleteId = sessionData.user?.id ?? athleteId.trim();
 
       bindConsentAthleteIdToSession(athleteId, sessionData.user?.id);
