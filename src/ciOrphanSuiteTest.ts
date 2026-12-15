@@ -88,10 +88,26 @@ if (
   console.log("[PASS] chrome smoke rejects blank pages, dev bundles, and timeouts");
 }
 
-if (fs.existsSync(path.join(root, "src/rlsPolicyTestSuite.ts")) || pkg.includes("test:rls-policy")) {
-  fail("strict CI branch must not carry the weaker RLS suite owned by the RLS PR");
+const rlsSuitePath = path.join(root, "src/rlsPolicyTestSuite.ts");
+const rlsSuitePresent = fs.existsSync(rlsSuitePath);
+const rlsScriptPresent = pkg.includes('"test:rls-policy"');
+if (rlsSuitePresent !== rlsScriptPresent) {
+  fail("RLS policy suite file and test:rls-policy script must land together");
+} else if (rlsSuitePresent) {
+  const rlsRun = spawnSync("npm", ["run", "test:rls-policy"], {
+    cwd: root,
+    encoding: "utf8",
+    env: process.env,
+  });
+  const rlsOutput = `${rlsRun.stdout ?? ""}${rlsRun.stderr ?? ""}`;
+  if (rlsRun.status !== 0 || !rlsOutput.includes("rls policy suite passed")) {
+    fail("landed RLS policy suite must exit 0 and print its result");
+    console.error(rlsOutput.slice(-800));
+  } else {
+    console.log("[PASS] landed RLS policy suite exited 0");
+  }
 } else {
-  console.log("[PASS] RLS policy suite is left to the RLS hardening branch");
+  console.log("[PASS] RLS policy suite is absent on this branch and is not banned");
 }
 
 if (failures > 0) {

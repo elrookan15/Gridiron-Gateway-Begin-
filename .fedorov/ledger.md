@@ -112,3 +112,17 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Recurrence Count: 1
 - Status: Active
 - Audit: 2026-12-15, Jonathan, fix-first strict/CI slice.
+
+## [2026-12-15] Orphan gate must not ban the RLS suite
+
+- Category: other
+- Persona: qa
+- File(s): `src/ciOrphanSuiteTest.ts`
+- Root Cause: The orphan gate failed when `src/rlsPolicyTestSuite.ts` or `test:rls-policy` existed. That blocks CI after the RLS PR and this PR both land.
+- Patch: Absence is allowed. If the suite file and script are both present, execute the suite and require its pass line. A file without the script, or the reverse, fails.
+- Red Test: The previous gate failed solely because the RLS suite existed.
+- Green Test: `npx tsx src/ciOrphanSuiteTest.ts` passes on this branch with the suite absent. A copied RLS suite must be executed rather than rejected for existing.
+- Regression Guard: `test:ci-orphans`.
+- Residual Risk: The RLS suite body is owned by the RLS PR. This branch does not add that file.
+- Recurrence Count: 1
+- Status: Active
