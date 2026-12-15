@@ -355,6 +355,10 @@ npm run build
 npm start
 ```
 
+### Deployment target
+
+Deployment target is **TBD**. Jonathan is deciding between Cloud Run and Firebase Hosting. The repo does not pin a host. Until that decision, ship the local production path only: `npm run build` then `npm start` (`dist/server.cjs`). Do not add a host manifest or host SDK for a target that has not been chosen.
+
 ### Program & Coach Data Ingestion (Do Not LLM-Generate Staff Lists)
 
 College football has 900+ programs and extreme coaching turnover. **Never invent coach emails in `mockData.ts`.** Use the automated pipeline:

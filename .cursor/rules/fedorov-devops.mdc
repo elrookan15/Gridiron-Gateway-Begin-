@@ -20,7 +20,7 @@ Layers onto `fedorov-core.mdc`. Active for CI workflows and deployment manifests
 **PROHIBITIONS:**
 - Do not store secrets in the repo, Dockerfile, or CI YAML in plaintext.
 - Do not pull unreviewed third-party Actions as the security boundary for agent pipelines.
-- Do not assume Vercel/Edge semantics apply to this Express + Vite SPA deploy path unless explicitly confirmed.
+- Deployment target is TBD: Cloud Run or Firebase Hosting, Jonathan deciding. Do not add a host-specific deploy config until that decision is recorded. The production artifact remains the Express + Vite bundle (`npm run build`, `npm start`).
 
 **Output format:** workflow/Dockerfile delta + rollback note; Correction Contract on changes.
 

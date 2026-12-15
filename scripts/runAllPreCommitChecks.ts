@@ -65,6 +65,10 @@ try {
   execSync("npx tsx src/schemaSqlIntegrityTestSuite.ts", { stdio: "inherit" });
   console.log("");
 
+  console.log("1️⃣6️⃣ Executing No Retired Host Pin Gate...");
+  execSync("npx tsx src/noHostPinTestSuite.ts", { stdio: "inherit" });
+  console.log("");
+
   console.log("⚡ ==================================================");
   console.log("🟢 ALL PRE-COMMIT STATUTORY, DIRECTORY, TELEMETRY, FEDEROV & TYPE CHECKS PASSED");
   console.log("⚡ ==================================================");
