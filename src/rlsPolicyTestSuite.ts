@@ -135,6 +135,9 @@ check(
     rollback.indexOf("DROP TRIGGER IF EXISTS trg_guard_contact_authorized") >
       rollback.indexOf("rollback refused to invent grants") &&
     rollback.includes("fn_guard_contact_authorized_insert") &&
+    rollback.includes("fn_apply_parental_consent_authorization") &&
+    rollback.includes("trg_apply_parental_consent") &&
+    rollback.includes("zero-grant inverse") &&
     rollback.includes("gridiron_rls_function_snapshot") &&
     rollback.indexOf("DROP POLICY IF EXISTS") < rollback.indexOf("users_own_authorization") &&
     rollback.includes("TO %s") &&
@@ -1448,6 +1451,62 @@ function executeShapes(): void {
       authRoleApply.output.trim(),
     );
 
+    const onlyDb = runPsql(psql, port, "postgres", "CREATE DATABASE gg_rls_only;");
+    check("ONLY users database created", onlyDb.status === 0, onlyDb.output);
+    bootstrap(psql, port, "gg_rls_only");
+    check("ONLY users schema applied", runPsql(psql, port, "gg_rls_only", COMPOSITE_DDL).status === 0);
+    const onlySeed = runPsql(
+      psql,
+      port,
+      "gg_rls_only",
+      `CREATE POLICY users_only_role ON public.college_coaches AS RESTRICTIVE FOR SELECT TO authenticated
+         USING (EXISTS (SELECT 1 FROM ONLY public.users u WHERE u.id = auth.uid() AND u.role = 'COMPLIANCE_OFFICER'::user_role));`,
+    );
+    check("ONLY users.role policy seeded", onlySeed.status === 0, onlySeed.output);
+    const onlyApply = runPsql(psql, port, "gg_rls_only", migration);
+    const onlyQual = runPsql(
+      psql,
+      port,
+      "gg_rls_only",
+      "SELECT coalesce(qual, '') FROM pg_policies WHERE tablename = 'college_coaches' AND policyname = 'users_only_role';",
+    );
+    const onlyApplied = runPsql(psql, port, "gg_rls_only", "SELECT coalesce((SELECT applied FROM public.gridiron_rls_apply_state LIMIT 1)::text, 'missing');");
+    check(
+      "ONLY users.role is rewritten and applied only when clean",
+      onlyApply.status === 0 &&
+        onlyQual.output.includes("users_own_authorization") &&
+        !/\bu\.role\b/.test(onlyQual.output) &&
+        onlyApplied.output.trim() === "true",
+      `${onlyApply.output.trim()} qual=${onlyQual.output.trim()} applied=${onlyApplied.output.trim()}`,
+    );
+
+    const otherSchemaDb = runPsql(psql, port, "postgres", "CREATE DATABASE gg_rls_otherschema;");
+    check("other-schema users database created", otherSchemaDb.status === 0, otherSchemaDb.output);
+    bootstrap(psql, port, "gg_rls_otherschema");
+    check("other-schema users schema applied", runPsql(psql, port, "gg_rls_otherschema", COMPOSITE_DDL).status === 0);
+    const otherSchemaSeed = runPsql(
+      psql,
+      port,
+      "gg_rls_otherschema",
+      `CREATE SCHEMA IF NOT EXISTS other;
+       CREATE TABLE IF NOT EXISTS other.users (id uuid PRIMARY KEY, role text);
+       CREATE POLICY other_schema_users_role ON public.college_coaches AS RESTRICTIVE FOR SELECT TO authenticated
+         USING (EXISTS (SELECT 1 FROM other.users u WHERE u.id = auth.uid() AND u.role = 'COMPLIANCE_OFFICER'));`,
+    );
+    check("other-schema users.role policy seeded", otherSchemaSeed.status === 0, otherSchemaSeed.output);
+    const otherSchemaApply = runPsql(psql, port, "gg_rls_otherschema", migration);
+    const otherSchemaApplied = runPsql(
+      psql,
+      port,
+      "gg_rls_otherschema",
+      "SELECT coalesce((SELECT applied FROM public.gridiron_rls_apply_state LIMIT 1)::text, 'missing');",
+    );
+    check(
+      "other-schema users.role leftover aborts without marking applied",
+      otherSchemaApply.status !== 0 && otherSchemaApplied.output.trim() !== "true",
+      `${otherSchemaApply.output.trim()} applied=${otherSchemaApplied.output.trim()}`,
+    );
+
     const bothKeyDb = runPsql(psql, port, "postgres", "CREATE DATABASE gg_rls_bothkey;");
     check("both-column consent database created", bothKeyDb.status === 0, bothKeyDb.output);
     bootstrap(psql, port, "gg_rls_bothkey");
@@ -1457,16 +1516,18 @@ function executeShapes(): void {
       port,
       "gg_rls_bothkey",
       `ALTER TABLE public.athlete_profiles ADD COLUMN athlete_id text;
-       UPDATE public.athlete_profiles SET athlete_id = 'shared-key' WHERE user_id = '11111111-1111-1111-1111-111111111111';
+       UPDATE public.athlete_profiles
+         SET athlete_id = '11111111-1111-1111-1111-111111111111'
+         WHERE user_id = '11111111-1111-1111-1111-111111111111';
        INSERT INTO public.users (id, role, first_name, last_name, email, phone, date_of_birth)
          VALUES ('22222222-2222-2222-2222-222222222222', 'ATHLETE', 'Other', 'Athlete', 'other@example.invalid', NULL, NULL);
        INSERT INTO public.athlete_profiles (user_id, athlete_id, first_name, last_name, contact_authorized)
-         VALUES ('22222222-2222-2222-2222-222222222222', '11111111-1111-1111-1111-111111111111', 'B', 'Two', FALSE);`,
+         VALUES ('22222222-2222-2222-2222-222222222222', 'cross-row-key', 'B', 'Two', FALSE);`,
     );
     check("both-column consent fixture prepared", bothKeyColumns.status === 0, bothKeyColumns.output.trim());
     const bothKeyApply = runPsql(psql, port, "gg_rls_bothkey", migration);
     check("both-column consent migration completes", bothKeyApply.status === 0, bothKeyApply.output.trim());
-    const bothKeyConflict = runPsql(
+    const bothKeyDual = runPsql(
       psql,
       port,
       "gg_rls_bothkey",
@@ -1474,11 +1535,30 @@ function executeShapes(): void {
          athlete_id, parent_name, parent_email, relationship, coppa_consent, messaging_consent, biometric_consent, digital_signature
        ) VALUES (
          '11111111-1111-1111-1111-111111111111', 'Parent', 'parent@example.invalid', 'MOTHER', TRUE, TRUE, TRUE, 'Parent'
+       );
+       SELECT contact_authorized FROM public.athlete_profiles WHERE user_id = '11111111-1111-1111-1111-111111111111';`,
+    );
+    check(
+      "dual-key same-row COPPA consent flips the single matching profile",
+      bothKeyDual.status === 0 && bothKeyDual.output.trim().endsWith("t"),
+      bothKeyDual.output.trim(),
+    );
+    const bothKeyConflict = runPsql(
+      psql,
+      port,
+      "gg_rls_bothkey",
+      `UPDATE public.athlete_profiles
+         SET athlete_id = '11111111-1111-1111-1111-111111111111'
+         WHERE user_id = '22222222-2222-2222-2222-222222222222';
+       INSERT INTO public.parental_consents (
+         athlete_id, parent_name, parent_email, relationship, coppa_consent, messaging_consent, biometric_consent, digital_signature
+       ) VALUES (
+         '11111111-1111-1111-1111-111111111111', 'Parent Two', 'parent2@example.invalid', 'FATHER', TRUE, TRUE, TRUE, 'Parent Two'
        );`,
     );
     check(
-      "both-column consent key refuses multi-key matches",
-      bothKeyConflict.status !== 0 && /athlete key columns|matched/.test(bothKeyConflict.output),
+      "cross-row dual-key consent still refuses ambiguous matches",
+      bothKeyConflict.status !== 0 && /matched/.test(bothKeyConflict.output),
       bothKeyConflict.output.trim(),
     );
 

@@ -25,6 +25,7 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 | 2026-12-15 | users.role rewrite missed canonical shapes and rollback left dependent policies | supabase-rls | security | Active |
 | 2026-12-15 | Rollback restored a policy subset and rewrite left JOIN users policies | supabase-rls | security | Active |
 | 2026-12-15 | Comma-join hang risk, auth.role false positive, consent multi-key | supabase-rls | security | Active |
+| 2026-12-15 | Leftover .role, capture coupling, dual-key consent, consent-trigger rollback | supabase-rls | security | Active |
 
 ## Entries
 
@@ -315,4 +316,19 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Recurrence Count: 1
 - Status: Active
 - Audit: 2026-12-15, Jonathan, NACHO round-9. Do not merge. Do not apply live.
+
+## [2026-12-15] Leftover .role, capture coupling, dual-key consent, consent-trigger rollback
+
+- Category: supabase-rls
+- Persona: security
+- File(s): `supabase/migrations/20261215010000_athlete_column_split_and_ingest_rls.sql`, `supabase/rollbacks/20261215010000_athlete_column_split_and_ingest_rls.rollback.sql`, `src/rlsPolicyTestSuite.ts`
+- Root Cause: Leftover detection missed alias `.role` / ONLY / quoted / other-schema forms and could still set `applied=true`. Table privilege capture lacked ON CONFLICT and dual-grantor ambiguity aborted late. Consent flip required exactly one key column, killing same-row dual-key COPPA. Rollback left migration-created consent trigger/function when absent from snapshots.
+- Patch: Rewrite handles ONLY and quoted users; leftover gate catches alias/quoted `.role` and aborts other-schema users. Capture ON CONFLICT on table+column privileges, dual-grantor abort, privilege/apply_state coupling check. Consent matches exactly one distinct profile row across dual keys. Rollback drops unsnapshotted consent trigger and `fn_apply_parental_consent_authorization`.
+- Red Test: Prior head refused same-row dual-key consent, left `u.role` leftovers undetectable by `(^|[^a-z_])\.role`, and did not drop consent apply objects on rollback.
+- Green Test: `node --import tsx src/rlsPolicyTestSuite.ts` passed (ONLY rewrite, other-schema abort, dual-key same-row flip, cross-row refuse, canonical rollback).
+- Regression Guard: `test:rls-policy`.
+- Residual Risk: Whitelist beyond data bypass and gate shapes beyond canonical remain backlog below P0. MERGE NO. APPLY NO.
+- Recurrence Count: 1
+- Status: Active
+- Audit: 2026-12-15, Jonathan, NACHO round-11. Do not merge. Do not apply live.
 

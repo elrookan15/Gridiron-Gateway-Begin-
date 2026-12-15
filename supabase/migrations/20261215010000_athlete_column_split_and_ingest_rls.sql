@@ -69,14 +69,40 @@ BEGIN
     RAISE EXCEPTION 'stale RLS snapshot remains after an incomplete rollback; re-apply refused';
   END IF;
 
-  -- Capture once when apply_state is absent so a zero-grant schema does not re-enter and PK-abort.
+  -- Capture once when apply_state is absent. Privilege rows without apply_state are a
+  -- coupling mismatch — abort rather than dual-insert or mark applied on a partial snap.
+  IF EXISTS (SELECT 1 FROM public.gridiron_rls_privilege_snapshot)
+     AND NOT EXISTS (SELECT 1 FROM public.gridiron_rls_apply_state) THEN
+    RAISE EXCEPTION 'privilege snapshot exists without apply_state; capture coupling refused';
+  END IF;
   IF NOT EXISTS (SELECT 1 FROM public.gridiron_rls_apply_state) THEN
+    IF EXISTS (
+      SELECT 1
+      FROM information_schema.table_privileges
+      WHERE table_schema = 'public'
+        AND table_name IN ('athlete_profiles', 'college_coaches', 'program_directory', 'coaching_staff', 'users')
+        AND grantee IN ('anon', 'authenticated', 'PUBLIC')
+      GROUP BY grantee, table_name, privilege_type
+      HAVING count(DISTINCT grantor) > 1
+    ) OR EXISTS (
+      SELECT 1
+      FROM information_schema.column_privileges
+      WHERE table_schema = 'public'
+        AND table_name IN ('athlete_profiles', 'college_coaches', 'program_directory', 'coaching_staff', 'users')
+        AND grantee IN ('anon', 'authenticated', 'PUBLIC')
+      GROUP BY grantee, table_name, privilege_type, column_name
+      HAVING count(DISTINCT grantor) > 1
+    ) THEN
+      RAISE EXCEPTION 'dual-grantor privilege capture is ambiguous; apply refused';
+    END IF;
+
     INSERT INTO public.gridiron_rls_privilege_snapshot (grantor, grantee, table_name, privilege_type, column_name)
     SELECT grantor, grantee, table_name, privilege_type, ''
     FROM information_schema.table_privileges
     WHERE table_schema = 'public'
       AND table_name IN ('athlete_profiles', 'college_coaches', 'program_directory', 'coaching_staff', 'users')
-      AND grantee IN ('anon', 'authenticated', 'PUBLIC');
+      AND grantee IN ('anon', 'authenticated', 'PUBLIC')
+    ON CONFLICT DO NOTHING;
 
     INSERT INTO public.gridiron_rls_privilege_snapshot (grantor, grantee, table_name, privilege_type, column_name)
     SELECT grantor, grantee, table_name, privilege_type, column_name
@@ -89,7 +115,8 @@ BEGIN
     INSERT INTO public.gridiron_rls_policy_snapshot (tablename, policyname, permissive, roles, cmd, qual, with_check)
     SELECT tablename, policyname, permissive, roles, cmd, qual, with_check
     FROM pg_policies
-    WHERE schemaname = 'public';
+    WHERE schemaname = 'public'
+    ON CONFLICT DO NOTHING;
 
     IF (SELECT count(*) FROM public.gridiron_rls_privilege_snapshot WHERE column_name = '')
        <> (
@@ -877,39 +904,37 @@ BEGIN
       SET search_path = public, pg_temp
       AS $body$
       DECLARE
-        key_name text;
-        key_hits integer := 0;
-        matched_athlete integer := 0;
-        matched_user integer := 0;
-        matched_id integer := 0;
+        matched_rows integer := 0;
         flipped integer := 0;
+        predicate text := 'FALSE';
       BEGIN
         PERFORM set_config('gridiron.consent_write', 'on', true);
+        -- Dual-key COPPA: athlete_id and user_id on the same row may both match.
+        -- Require exactly one distinct profile row, not exactly one key column.
         IF EXISTS (
           SELECT 1 FROM information_schema.columns
           WHERE table_schema = 'public' AND table_name = 'athlete_profiles' AND column_name = 'athlete_id'
         ) THEN
-          EXECUTE 'SELECT count(*) FROM public.athlete_profiles p WHERE p.athlete_id::text = $1' INTO matched_athlete USING NEW.athlete_id;
+          predicate := predicate || ' OR p.athlete_id::text = $1';
         END IF;
         IF EXISTS (
           SELECT 1 FROM information_schema.columns
           WHERE table_schema = 'public' AND table_name = 'athlete_profiles' AND column_name = 'user_id'
         ) THEN
-          EXECUTE 'SELECT count(*) FROM public.athlete_profiles p WHERE p.user_id::text = $1' INTO matched_user USING NEW.athlete_id;
+          predicate := predicate || ' OR p.user_id::text = $1';
         END IF;
         IF EXISTS (
           SELECT 1 FROM information_schema.columns
           WHERE table_schema = 'public' AND table_name = 'athlete_profiles' AND column_name = 'id'
         ) THEN
-          EXECUTE 'SELECT count(*) FROM public.athlete_profiles p WHERE p.id::text = $1' INTO matched_id USING NEW.athlete_id;
+          predicate := predicate || ' OR p.id::text = $1';
         END IF;
-        IF matched_athlete = 1 THEN key_hits := key_hits + 1; key_name := 'athlete_id'; END IF;
-        IF matched_user = 1 THEN key_hits := key_hits + 1; key_name := 'user_id'; END IF;
-        IF matched_id = 1 THEN key_hits := key_hits + 1; key_name := 'id'; END IF;
-        IF key_hits <> 1 THEN
-          RAISE EXCEPTION 'parental consent flip matched % athlete key columns', key_hits;
+        EXECUTE 'SELECT count(*) FROM public.athlete_profiles p WHERE ' || predicate
+          INTO matched_rows USING NEW.athlete_id;
+        IF matched_rows <> 1 THEN
+          RAISE EXCEPTION 'parental consent flip matched % athlete profiles', matched_rows;
         END IF;
-        EXECUTE format('UPDATE public.athlete_profiles SET contact_authorized = TRUE WHERE %I::text = $1', key_name)
+        EXECUTE 'UPDATE public.athlete_profiles p SET contact_authorized = TRUE WHERE ' || predicate
           USING NEW.athlete_id;
         GET DIAGNOSTICS flipped = ROW_COUNT;
         IF flipped <> 1 THEN
@@ -938,12 +963,9 @@ BEGIN
     SET search_path = public, pg_temp
     AS $body$
     DECLARE
-      key_name text;
-      key_hits integer := 0;
-      matched_athlete integer := 0;
-      matched_user integer := 0;
-      matched_id integer := 0;
+      matched_rows integer := 0;
       flipped integer := 0;
+      predicate text := 'FALSE';
     BEGIN
       IF auth.uid() IS NULL OR target_athlete IS DISTINCT FROM auth.uid()::text THEN
         RAISE EXCEPTION 'contact authorization revoke requires the athlete session'
@@ -954,27 +976,26 @@ BEGIN
         SELECT 1 FROM information_schema.columns
         WHERE table_schema = 'public' AND table_name = 'athlete_profiles' AND column_name = 'athlete_id'
       ) THEN
-        EXECUTE 'SELECT count(*) FROM public.athlete_profiles p WHERE p.athlete_id::text = $1' INTO matched_athlete USING target_athlete;
+        predicate := predicate || ' OR p.athlete_id::text = $1';
       END IF;
       IF EXISTS (
         SELECT 1 FROM information_schema.columns
         WHERE table_schema = 'public' AND table_name = 'athlete_profiles' AND column_name = 'user_id'
       ) THEN
-        EXECUTE 'SELECT count(*) FROM public.athlete_profiles p WHERE p.user_id::text = $1' INTO matched_user USING target_athlete;
+        predicate := predicate || ' OR p.user_id::text = $1';
       END IF;
       IF EXISTS (
         SELECT 1 FROM information_schema.columns
         WHERE table_schema = 'public' AND table_name = 'athlete_profiles' AND column_name = 'id'
       ) THEN
-        EXECUTE 'SELECT count(*) FROM public.athlete_profiles p WHERE p.id::text = $1' INTO matched_id USING target_athlete;
+        predicate := predicate || ' OR p.id::text = $1';
       END IF;
-      IF matched_athlete = 1 THEN key_hits := key_hits + 1; key_name := 'athlete_id'; END IF;
-      IF matched_user = 1 THEN key_hits := key_hits + 1; key_name := 'user_id'; END IF;
-      IF matched_id = 1 THEN key_hits := key_hits + 1; key_name := 'id'; END IF;
-      IF key_hits <> 1 THEN
-        RAISE EXCEPTION 'contact authorization revoke matched % athlete key columns', key_hits;
+      EXECUTE 'SELECT count(*) FROM public.athlete_profiles p WHERE ' || predicate
+        INTO matched_rows USING target_athlete;
+      IF matched_rows <> 1 THEN
+        RAISE EXCEPTION 'contact authorization revoke matched % athlete profiles', matched_rows;
       END IF;
-      EXECUTE format('UPDATE public.athlete_profiles SET contact_authorized = FALSE WHERE %I::text = $1', key_name)
+      EXECUTE 'UPDATE public.athlete_profiles p SET contact_authorized = FALSE WHERE ' || predicate
         USING target_athlete;
       GET DIAGNOSTICS flipped = ROW_COUNT;
       IF flipped <> 1 THEN
@@ -1095,9 +1116,18 @@ BEGIN
     RETURN NULL;
   END IF;
 
-  IF rewritten ~* 'FROM[[:space:]]+(public\.)?users[[:space:]]*,'
-     OR rewritten ~* ',[[:space:]]*(public\.)?users([^a-z0-9_]|$)' THEN
+  IF rewritten ~* 'FROM[[:space:]]+(ONLY[[:space:]]+)?(public\.)?users[[:space:]]*,'
+     OR rewritten ~* ',[[:space:]]*(ONLY[[:space:]]+)?(public\.)?users([^a-z0-9_]|$)'
+     OR rewritten ~* 'FROM[[:space:]]+(ONLY[[:space:]]+)?("[Uu][Ss][Ee][Rr][Ss]")[[:space:]]*,'
+     OR rewritten ~* ',[[:space:]]*(ONLY[[:space:]]+)?("[Uu][Ss][Ee][Rr][Ss]")([^a-z0-9_]|$)' THEN
     RAISE EXCEPTION 'users rewrite refused a comma-join users reference';
+  END IF;
+  -- Other-schema users is not in scope; abort rather than leave applied=true.
+  IF regexp_replace(rewritten, '(FROM|JOIN)[[:space:]]+(ONLY[[:space:]]+)?public\.users\M', '\1 X', 'gi')
+       ~* '(FROM|JOIN)[[:space:]]+(ONLY[[:space:]]+)?[a-z_][a-z0-9_]*\.users\M'
+     OR regexp_replace(rewritten, 'public\.users\.role', '', 'gi') ~* '[a-z_][a-z0-9_]*\.users\.role'
+     OR regexp_replace(rewritten, 'public\."[Uu][Ss][Ee][Rr][Ss]"\.role', '', 'gi') ~* '[a-z_][a-z0-9_]*\."[Uu][Ss][Ee][Rr][Ss]"\.role' THEN
+    RAISE EXCEPTION 'users rewrite refused a non-public schema users.role reference';
   END IF;
 
   LOOP
@@ -1107,7 +1137,7 @@ BEGIN
     END IF;
     alias_match := regexp_match(
       rewritten,
-      '(?:FROM|JOIN)[[:space:]]+(?:public\.)?users\M[[:space:]]+(?:AS[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)',
+      '(?:FROM|JOIN)[[:space:]]+(?:ONLY[[:space:]]+)?(?:(?:public\.)?users|"[Uu][Ss][Ee][Rr][Ss]")\M[[:space:]]+(?:AS[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)',
       'i'
     );
     EXIT WHEN alias_match IS NULL;
@@ -1122,13 +1152,13 @@ BEGIN
     before_replace := rewritten;
     rewritten := regexp_replace(
       rewritten,
-      'FROM[[:space:]]+(?:public\.)?users\M[[:space:]]+(?:AS[[:space:]]+)?' || alias_name || '\M',
+      'FROM[[:space:]]+(?:ONLY[[:space:]]+)?(?:(?:public\.)?users|"[Uu][Ss][Ee][Rr][Ss]")\M[[:space:]]+(?:AS[[:space:]]+)?' || alias_name || '\M',
       'FROM public.users_own_authorization() caller',
       'gi'
     );
     rewritten := regexp_replace(
       rewritten,
-      'JOIN[[:space:]]+(?:public\.)?users\M[[:space:]]+(?:AS[[:space:]]+)?' || alias_name || '\M',
+      'JOIN[[:space:]]+(?:ONLY[[:space:]]+)?(?:(?:public\.)?users|"[Uu][Ss][Ee][Rr][Ss]")\M[[:space:]]+(?:AS[[:space:]]+)?' || alias_name || '\M',
       'JOIN public.users_own_authorization() caller',
       'gi'
     );
@@ -1144,20 +1174,21 @@ BEGIN
 
   rewritten := regexp_replace(
     rewritten,
-    'FROM[[:space:]]+(?:public\.)?users\M(?=[[:space:]]|$|\))',
+    'FROM[[:space:]]+(?:ONLY[[:space:]]+)?(?:(?:public\.)?users|"[Uu][Ss][Ee][Rr][Ss]")\M(?=[[:space:]]|$|\))',
     'FROM public.users_own_authorization() caller',
     'gi'
   );
   rewritten := regexp_replace(
     rewritten,
-    'JOIN[[:space:]]+(?:public\.)?users\M(?=[[:space:]]|$|\)|ON)',
+    'JOIN[[:space:]]+(?:ONLY[[:space:]]+)?(?:(?:public\.)?users|"[Uu][Ss][Ee][Rr][Ss]")\M(?=[[:space:]]|$|\)|ON)',
     'JOIN public.users_own_authorization() caller',
     'gi'
   );
-  rewritten := regexp_replace(rewritten, '\([[:space:]]*users(_[0-9]+)?\.id[[:space:]]*=[[:space:]]*auth\.uid\(\)[[:space:]]*\)', 'TRUE', 'gi');
-  rewritten := regexp_replace(rewritten, 'users(_[0-9]+)?\.id[[:space:]]*=[[:space:]]*auth\.uid\(\)', 'TRUE', 'gi');
-  rewritten := regexp_replace(rewritten, '\([[:space:]]*users(_[0-9]+)?\.role(::[a-zA-Z0-9_]+)?[[:space:]]*\)', 'caller.role', 'gi');
-  rewritten := regexp_replace(rewritten, 'users(_[0-9]+)?\.role(::[a-zA-Z0-9_]+)?', 'caller.role', 'gi');
+  rewritten := regexp_replace(rewritten, '\([[:space:]]*(?:public\.)?users(_[0-9]+)?\.id[[:space:]]*=[[:space:]]*auth\.uid\(\)[[:space:]]*\)', 'TRUE', 'gi');
+  rewritten := regexp_replace(rewritten, '(?:public\.)?users(_[0-9]+)?\.id[[:space:]]*=[[:space:]]*auth\.uid\(\)', 'TRUE', 'gi');
+  rewritten := regexp_replace(rewritten, '\([[:space:]]*(?:public\.)?users(_[0-9]+)?\.role(::[a-zA-Z0-9_]+)?[[:space:]]*\)', 'caller.role', 'gi');
+  rewritten := regexp_replace(rewritten, '(?:public\.)?users(_[0-9]+)?\.role(::[a-zA-Z0-9_]+)?', 'caller.role', 'gi');
+  rewritten := regexp_replace(rewritten, '"[Uu][Ss][Ee][Rr][Ss]"\.role(::[a-zA-Z0-9_]+)?', 'caller.role', 'gi');
   rewritten := regexp_replace(
     rewritten,
     'caller\.role([[:space:]]*(=|<>|!=)[[:space:]]*\(?)(''[^'']*''::[a-zA-Z_][a-zA-Z0-9_]*)',
@@ -1209,24 +1240,37 @@ BEGIN
     END IF;
     new_qual := public.gridiron_rewrite_users_role_expr(pol.qual);
     new_check := public.gridiron_rewrite_users_role_expr(pol.with_check);
+    -- Leftover gate: any unrewritten users/alias/quoted .role aborts. applied stays false.
     IF coalesce(new_qual, '') ~ 'users(_[0-9]+)?\.role([^a-z0-9_]|$)'
        OR coalesce(new_check, '') ~ 'users(_[0-9]+)?\.role([^a-z0-9_]|$)'
-       OR coalesce(new_qual, '') ~* 'FROM[[:space:]]+(public\.)?users\M'
-       OR coalesce(new_check, '') ~* 'FROM[[:space:]]+(public\.)?users\M'
-       OR coalesce(new_qual, '') ~* 'JOIN[[:space:]]+(public\.)?users\M'
-       OR coalesce(new_check, '') ~* 'JOIN[[:space:]]+(public\.)?users\M'
+       OR coalesce(new_qual, '') ~* '"[Uu][Ss][Ee][Rr][Ss]"\.role'
+       OR coalesce(new_check, '') ~* '"[Uu][Ss][Ee][Rr][Ss]"\.role'
+       OR coalesce(new_qual, '') ~* 'FROM[[:space:]]+(ONLY[[:space:]]+)?((public\.)?users|"[Uu][Ss][Ee][Rr][Ss]")\M'
+       OR coalesce(new_check, '') ~* 'FROM[[:space:]]+(ONLY[[:space:]]+)?((public\.)?users|"[Uu][Ss][Ee][Rr][Ss]")\M'
+       OR coalesce(new_qual, '') ~* 'JOIN[[:space:]]+(ONLY[[:space:]]+)?((public\.)?users|"[Uu][Ss][Ee][Rr][Ss]")\M'
+       OR coalesce(new_check, '') ~* 'JOIN[[:space:]]+(ONLY[[:space:]]+)?((public\.)?users|"[Uu][Ss][Ee][Rr][Ss]")\M'
        OR regexp_replace(
-            regexp_replace(coalesce(new_qual, ''), 'caller\.role', '', 'g'),
-            'auth\.role(\(\))?',
+            regexp_replace(
+              regexp_replace(coalesce(new_qual, ''), 'caller\.role', '', 'g'),
+              'auth\.role(\(\))?',
+              '',
+              'g'
+            ),
+            'role_tier',
             '',
-            'g'
-          ) ~ '(^|[^a-z_])\.role([^a-z0-9_]|$)'
+            'gi'
+          ) ~* '([a-z_][a-z0-9_]*|"[^"]+")\.role([^a-z0-9_]|$)'
        OR regexp_replace(
-            regexp_replace(coalesce(new_check, ''), 'caller\.role', '', 'g'),
-            'auth\.role(\(\))?',
+            regexp_replace(
+              regexp_replace(coalesce(new_check, ''), 'caller\.role', '', 'g'),
+              'auth\.role(\(\))?',
+              '',
+              'g'
+            ),
+            'role_tier',
             '',
-            'g'
-          ) ~ '(^|[^a-z_])\.role([^a-z0-9_]|$)' THEN
+            'gi'
+          ) ~* '([a-z_][a-z0-9_]*|"[^"]+")\.role([^a-z0-9_]|$)' THEN
       RAISE EXCEPTION 'users.role rewrite left a users reference on policy %', pol.policyname;
     END IF;
     IF pol.roles IS NOT NULL THEN
@@ -1350,22 +1394,34 @@ BEGIN
       AND (
         coalesce(qual, '') ~ 'users(_[0-9]+)?\.role([^a-z0-9_]|$)'
         OR coalesce(with_check, '') ~ 'users(_[0-9]+)?\.role([^a-z0-9_]|$)'
-        OR coalesce(qual, '') ~* 'FROM[[:space:]]+(public\.)?users\M'
-        OR coalesce(with_check, '') ~* 'FROM[[:space:]]+(public\.)?users\M'
-        OR coalesce(qual, '') ~* 'JOIN[[:space:]]+(public\.)?users\M'
-        OR coalesce(with_check, '') ~* 'JOIN[[:space:]]+(public\.)?users\M'
+        OR coalesce(qual, '') ~* '"[Uu][Ss][Ee][Rr][Ss]"\.role'
+        OR coalesce(with_check, '') ~* '"[Uu][Ss][Ee][Rr][Ss]"\.role'
+        OR coalesce(qual, '') ~* 'FROM[[:space:]]+(ONLY[[:space:]]+)?((public\.)?users|"[Uu][Ss][Ee][Rr][Ss]")\M'
+        OR coalesce(with_check, '') ~* 'FROM[[:space:]]+(ONLY[[:space:]]+)?((public\.)?users|"[Uu][Ss][Ee][Rr][Ss]")\M'
+        OR coalesce(qual, '') ~* 'JOIN[[:space:]]+(ONLY[[:space:]]+)?((public\.)?users|"[Uu][Ss][Ee][Rr][Ss]")\M'
+        OR coalesce(with_check, '') ~* 'JOIN[[:space:]]+(ONLY[[:space:]]+)?((public\.)?users|"[Uu][Ss][Ee][Rr][Ss]")\M'
         OR regexp_replace(
-             regexp_replace(coalesce(qual, ''), 'caller\.role', '', 'g'),
-             'auth\.role(\(\))?',
+             regexp_replace(
+               regexp_replace(coalesce(qual, ''), 'caller\.role', '', 'g'),
+               'auth\.role(\(\))?',
+               '',
+               'g'
+             ),
+             'role_tier',
              '',
-             'g'
-           ) ~ '(^|[^a-z_])\.role([^a-z0-9_]|$)'
+             'gi'
+           ) ~* '([a-z_][a-z0-9_]*|"[^"]+")\.role([^a-z0-9_]|$)'
         OR regexp_replace(
-             regexp_replace(coalesce(with_check, ''), 'caller\.role', '', 'g'),
-             'auth\.role(\(\))?',
+             regexp_replace(
+               regexp_replace(coalesce(with_check, ''), 'caller\.role', '', 'g'),
+               'auth\.role(\(\))?',
+               '',
+               'g'
+             ),
+             'role_tier',
              '',
-             'g'
-           ) ~ '(^|[^a-z_])\.role([^a-z0-9_]|$)'
+             'gi'
+           ) ~* '([a-z_][a-z0-9_]*|"[^"]+")\.role([^a-z0-9_]|$)'
       )
   ) THEN
     RAISE EXCEPTION 'users.role policy was not rewritten; apply marker left incomplete';

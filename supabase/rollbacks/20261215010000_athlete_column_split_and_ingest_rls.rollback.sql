@@ -18,6 +18,9 @@ BEGIN
      AND NOT EXISTS (SELECT 1 FROM public.gridiron_rls_privilege_snapshot) THEN
     RAISE EXCEPTION 'gridiron RLS privilege snapshot is missing; rollback refused to invent grants';
   END IF;
+  -- Empty privilege snapshot is a valid zero-grant inverse: REVOKE ALL then restore
+  -- nothing returns hardened tables to the pre-apply empty grant set. Abort only when
+  -- both privilege and policy inventories are missing (handled above).
   -- Empty policy snapshot is valid for lean schemas that had no pre-apply policies.
   -- Schema-wide wipe is avoided by dropping only hardened-table policies and snapshotted names.
 END $$;
@@ -197,6 +200,16 @@ BEGIN
     EXECUTE 'DROP TRIGGER IF EXISTS trg_athlete_owner_match ON public.athlete_profiles';
   END IF;
 
+  -- True inverse: drop migration-created consent trigger when it was not pre-snapshotted.
+  IF to_regclass('public.parental_consents') IS NOT NULL THEN
+    IF to_regclass('public.gridiron_rls_trigger_snapshot') IS NULL
+       OR NOT EXISTS (
+         SELECT 1 FROM public.gridiron_rls_trigger_snapshot WHERE tgname = 'trg_apply_parental_consent'
+       ) THEN
+      EXECUTE 'DROP TRIGGER IF EXISTS trg_apply_parental_consent ON public.parental_consents';
+    END IF;
+  END IF;
+
   IF to_regclass('public.gridiron_rls_trigger_snapshot') IS NOT NULL THEN
     FOR snap IN
       SELECT t.tgname, c.relname
@@ -226,6 +239,7 @@ BEGIN
     'public.users_own_contact()',
     'public.users_own_authorization()',
     'public.fn_revoke_contact_authorization(text)',
+    'public.fn_apply_parental_consent_authorization()',
     'public.fn_athlete_owner_match()',
     'public.fn_guard_contact_authorized()',
     'public.fn_guard_contact_authorized_insert()',
