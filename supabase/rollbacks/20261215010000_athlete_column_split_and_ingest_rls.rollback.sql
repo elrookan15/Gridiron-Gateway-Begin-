@@ -18,6 +18,8 @@ BEGIN
      AND NOT EXISTS (SELECT 1 FROM public.gridiron_rls_privilege_snapshot) THEN
     RAISE EXCEPTION 'gridiron RLS privilege snapshot is missing; rollback refused to invent grants';
   END IF;
+  -- Empty policy snapshot is valid for lean schemas that had no pre-apply policies.
+  -- Schema-wide wipe is avoided by dropping only hardened-table policies and snapshotted names.
 END $$;
 
 DO $$
@@ -45,6 +47,7 @@ BEGIN
     END LOOP;
   END LOOP;
 
+  -- Drop only hardened-table policies and snapshotted policy names — not every policy on every table.
   FOREACH target IN ARRAY ARRAY['athlete_profiles', 'college_coaches', 'program_directory', 'coaching_staff', 'users']
   LOOP
     IF to_regclass('public.' || target) IS NULL THEN
@@ -60,19 +63,13 @@ BEGIN
   END LOOP;
 
   FOR snap IN
-    SELECT DISTINCT tablename
+    SELECT tablename, policyname
     FROM public.gridiron_rls_policy_snapshot
   LOOP
     IF to_regclass('public.' || snap.tablename) IS NULL THEN
       CONTINUE;
     END IF;
-    FOR pol IN
-      SELECT policyname
-      FROM pg_policies
-      WHERE schemaname = 'public' AND tablename = snap.tablename
-    LOOP
-      EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', pol.policyname, snap.tablename);
-    END LOOP;
+    EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', snap.policyname, snap.tablename);
   END LOOP;
 
   FOR snap IN
@@ -139,6 +136,7 @@ BEGIN
       SELECT proname, definition
       FROM public.gridiron_rls_function_snapshot
     LOOP
+      -- Whitelist: a single CREATE FUNCTION statement only. No blacklist of trailing verbs.
       IF snap.definition !~* '^[[:space:]]*CREATE([[:space:]]+OR[[:space:]]+REPLACE)?[[:space:]]+FUNCTION[[:space:]]+([a-z_][a-z0-9_]*\.)?[a-z_][a-z0-9_]*[[:space:]]*\(' THEN
         RAISE EXCEPTION 'rollback refused a snapshot function definition that is not a function restore';
       END IF;
@@ -148,8 +146,12 @@ BEGIN
       IF snap.definition !~* 'LANGUAGE[[:space:]]+[a-z_]+' THEN
         RAISE EXCEPTION 'rollback refused a snapshot function definition that is not a function restore';
       END IF;
-      IF snap.definition ~* '\$[a-zA-Z0-9_]*\$[[:space:]]*;[[:space:]]*(DROP|CREATE|ALTER|GRANT|REVOKE|INSERT|UPDATE|DELETE|DO|COPY)[[:space:]]' THEN
-        RAISE EXCEPTION 'rollback refused a snapshot function definition that is not a function restore';
+      IF snap.definition !~* '\$[a-zA-Z0-9_]*\$[[:space:]]*;[[:space:]]*$'
+         AND snap.definition !~* '\$[a-zA-Z0-9_]*\$[[:space:]]*$' THEN
+        RAISE EXCEPTION 'rollback refused a snapshot function definition that is not a single CREATE FUNCTION';
+      END IF;
+      IF snap.definition ~* '\$[a-zA-Z0-9_]*\$[[:space:]]*;[[:space:]]+\S' THEN
+        RAISE EXCEPTION 'rollback refused a snapshot function definition with a trailing statement';
       END IF;
       EXECUTE snap.definition;
     END LOOP;

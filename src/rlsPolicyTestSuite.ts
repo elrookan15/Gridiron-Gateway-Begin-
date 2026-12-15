@@ -607,7 +607,7 @@ function executeShapes(): void {
     );
     check(
       "lean consent flip raises when no athlete row matches",
-      leanConsentMiss.status !== 0 && leanConsentMiss.output.includes("matched 0 athlete"),
+      leanConsentMiss.status !== 0 && /matched 0 athlete/.test(leanConsentMiss.output),
       leanConsentMiss.output.trim(),
     );
     const leanRevoke = runPsql(
@@ -635,7 +635,7 @@ function executeShapes(): void {
     );
     check(
       "lean revoke raises when no athlete row matches",
-      leanRevokeMiss.status !== 0 && leanRevokeMiss.output.includes("matched no athlete"),
+      leanRevokeMiss.status !== 0 && /matched 0 athlete|matched no athlete/.test(leanRevokeMiss.output),
       leanRevokeMiss.output.trim(),
     );
     assertAuthenticated(
@@ -1357,6 +1357,35 @@ function executeShapes(): void {
       `${commaApply.output.trim()} applied=${commaApplied.output.trim()}`,
     );
 
+    const hangDb = runPsql(psql, port, "postgres", "CREATE DATABASE gg_rls_hang;");
+    check("hanging comma-join database created", hangDb.status === 0, hangDb.output);
+    bootstrap(psql, port, "gg_rls_hang");
+    check("hanging comma-join schema applied", runPsql(psql, port, "gg_rls_hang", COMPOSITE_DDL).status === 0);
+    const hangSeed = runPsql(
+      psql,
+      port,
+      "gg_rls_hang",
+      `CREATE POLICY users_hang_role ON public.college_coaches AS RESTRICTIVE FOR SELECT TO authenticated
+         USING (EXISTS (SELECT 1 FROM public.schools s, public.users u WHERE u.id = auth.uid() AND u.role = 'COMPLIANCE_OFFICER'::user_role AND s.school_id = college_coaches.school_id));`,
+    );
+    check("hanging comma-join users policy seeded", hangSeed.status === 0, hangSeed.output);
+    const hangApply = runPsql(
+      psql,
+      port,
+      "gg_rls_hang",
+      "SET statement_timeout = '3s';\n" + migration,
+    );
+    const hangApplied = runPsql(psql, port, "gg_rls_hang", "SELECT coalesce((SELECT applied::text FROM public.gridiron_rls_apply_state LIMIT 1), 'missing');");
+    check(
+      "aliased comma-join users rewrite aborts under timeout guard",
+      hangApply.status !== 0
+        && !/timeout|canceling statement/i.test(hangApply.output)
+        && hangApply.output.includes("comma-join")
+        && hangApplied.output.trim() !== "t"
+        && hangApplied.output.trim() !== "true",
+      `${hangApply.output.trim()} applied=${hangApplied.output.trim()}`,
+    );
+
     const aliasDb = runPsql(psql, port, "postgres", "CREATE DATABASE gg_rls_alias;");
     check("non-role alias database created", aliasDb.status === 0, aliasDb.output);
     bootstrap(psql, port, "gg_rls_alias");
@@ -1394,6 +1423,63 @@ function executeShapes(): void {
       "rewritten TO anon policy can execute users_own_authorization",
       anonApply.status === 0 && anonGrant.output.trim() === "t",
       `${anonApply.output.trim()} grant=${anonGrant.output.trim()}`,
+    );
+
+    const authRoleDb = runPsql(psql, port, "postgres", "CREATE DATABASE gg_rls_authrole;");
+    check("auth.role database created", authRoleDb.status === 0, authRoleDb.output);
+    bootstrap(psql, port, "gg_rls_authrole");
+    check("auth.role schema applied", runPsql(psql, port, "gg_rls_authrole", COMPOSITE_DDL).status === 0);
+    const authRoleSeed = runPsql(
+      psql,
+      port,
+      "gg_rls_authrole",
+      `CREATE SCHEMA IF NOT EXISTS auth;
+       CREATE OR REPLACE FUNCTION auth.role() RETURNS text LANGUAGE sql STABLE AS $$ SELECT 'authenticated'::text $$;
+       CREATE POLICY auth_role_and_users ON public.schools AS RESTRICTIVE FOR SELECT TO authenticated
+         USING (auth.role() = 'authenticated' AND EXISTS (
+           SELECT 1 FROM public.users WHERE users.id = auth.uid() AND users.role = 'COMPLIANCE_OFFICER'::user_role
+         ));`,
+    );
+    check("auth.role users policy seeded", authRoleSeed.status === 0, authRoleSeed.output);
+    const authRoleApply = runPsql(psql, port, "gg_rls_authrole", migration);
+    check(
+      "auth.role is not a false-positive leftover users.role abort",
+      authRoleApply.status === 0,
+      authRoleApply.output.trim(),
+    );
+
+    const bothKeyDb = runPsql(psql, port, "postgres", "CREATE DATABASE gg_rls_bothkey;");
+    check("both-column consent database created", bothKeyDb.status === 0, bothKeyDb.output);
+    bootstrap(psql, port, "gg_rls_bothkey");
+    check("both-column consent schema applied", runPsql(psql, port, "gg_rls_bothkey", COMPOSITE_DDL).status === 0);
+    const bothKeyColumns = runPsql(
+      psql,
+      port,
+      "gg_rls_bothkey",
+      `ALTER TABLE public.athlete_profiles ADD COLUMN athlete_id text;
+       UPDATE public.athlete_profiles SET athlete_id = 'shared-key' WHERE user_id = '11111111-1111-1111-1111-111111111111';
+       INSERT INTO public.users (id, role, first_name, last_name, email, phone, date_of_birth)
+         VALUES ('22222222-2222-2222-2222-222222222222', 'ATHLETE', 'Other', 'Athlete', 'other@example.invalid', NULL, NULL);
+       INSERT INTO public.athlete_profiles (user_id, athlete_id, first_name, last_name, contact_authorized)
+         VALUES ('22222222-2222-2222-2222-222222222222', '11111111-1111-1111-1111-111111111111', 'B', 'Two', FALSE);`,
+    );
+    check("both-column consent fixture prepared", bothKeyColumns.status === 0, bothKeyColumns.output.trim());
+    const bothKeyApply = runPsql(psql, port, "gg_rls_bothkey", migration);
+    check("both-column consent migration completes", bothKeyApply.status === 0, bothKeyApply.output.trim());
+    const bothKeyConflict = runPsql(
+      psql,
+      port,
+      "gg_rls_bothkey",
+      `INSERT INTO public.parental_consents (
+         athlete_id, parent_name, parent_email, relationship, coppa_consent, messaging_consent, biometric_consent, digital_signature
+       ) VALUES (
+         '11111111-1111-1111-1111-111111111111', 'Parent', 'parent@example.invalid', 'MOTHER', TRUE, TRUE, TRUE, 'Parent'
+       );`,
+    );
+    check(
+      "both-column consent key refuses multi-key matches",
+      bothKeyConflict.status !== 0 && /athlete key columns|matched/.test(bothKeyConflict.output),
+      bothKeyConflict.output.trim(),
     );
 
     const missingDb = runPsql(psql, port, "postgres", "CREATE DATABASE gg_rls_missing;");

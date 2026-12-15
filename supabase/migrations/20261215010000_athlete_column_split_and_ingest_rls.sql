@@ -69,7 +69,8 @@ BEGIN
     RAISE EXCEPTION 'stale RLS snapshot remains after an incomplete rollback; re-apply refused';
   END IF;
 
-  IF NOT EXISTS (SELECT 1 FROM public.gridiron_rls_privilege_snapshot) THEN
+  -- Capture once when apply_state is absent so a zero-grant schema does not re-enter and PK-abort.
+  IF NOT EXISTS (SELECT 1 FROM public.gridiron_rls_apply_state) THEN
     INSERT INTO public.gridiron_rls_privilege_snapshot (grantor, grantee, table_name, privilege_type, column_name)
     SELECT grantor, grantee, table_name, privilege_type, ''
     FROM information_schema.table_privileges
@@ -138,9 +139,7 @@ BEGIN
         'trg_apply_parental_consent'
       )
     ON CONFLICT DO NOTHING;
-  END IF;
 
-  IF NOT EXISTS (SELECT 1 FROM public.gridiron_rls_apply_state) THEN
     INSERT INTO public.gridiron_rls_apply_state (applied) VALUES (false);
   END IF;
 END $$;
@@ -866,7 +865,8 @@ END $$;
 
 DO $$
 BEGIN
-  IF to_regprocedure('public.fn_apply_parental_consent_authorization()') IS NULL THEN
+  IF to_regclass('public.parental_consents') IS NULL
+     AND to_regprocedure('public.fn_apply_parental_consent_authorization()') IS NULL THEN
     RAISE NOTICE 'parental consent apply function absent; consent flag deferred';
   ELSE
     EXECUTE $fn$
@@ -877,51 +877,57 @@ BEGIN
       SET search_path = public, pg_temp
       AS $body$
       DECLARE
-        has_id boolean;
-        has_user_id boolean;
-        has_athlete_pk boolean;
-        matched integer := 0;
+        key_name text;
+        key_hits integer := 0;
+        matched_athlete integer := 0;
+        matched_user integer := 0;
+        matched_id integer := 0;
         flipped integer := 0;
       BEGIN
         PERFORM set_config('gridiron.consent_write', 'on', true);
-        SELECT EXISTS (
-          SELECT 1 FROM information_schema.columns
-          WHERE table_schema = 'public' AND table_name = 'athlete_profiles' AND column_name = 'id'
-        ) INTO has_id;
-        SELECT EXISTS (
-          SELECT 1 FROM information_schema.columns
-          WHERE table_schema = 'public' AND table_name = 'athlete_profiles' AND column_name = 'user_id'
-        ) INTO has_user_id;
-        SELECT EXISTS (
+        IF EXISTS (
           SELECT 1 FROM information_schema.columns
           WHERE table_schema = 'public' AND table_name = 'athlete_profiles' AND column_name = 'athlete_id'
-        ) INTO has_athlete_pk;
-        matched := 0;
-        IF has_athlete_pk THEN
-          EXECUTE 'SELECT count(*) FROM public.athlete_profiles p WHERE p.athlete_id::text = $1' INTO matched USING NEW.athlete_id;
-        ELSIF has_user_id THEN
-          EXECUTE 'SELECT count(*) FROM public.athlete_profiles p WHERE p.user_id::text = $1' INTO matched USING NEW.athlete_id;
-        ELSIF has_id THEN
-          EXECUTE 'SELECT count(*) FROM public.athlete_profiles p WHERE p.id::text = $1' INTO matched USING NEW.athlete_id;
+        ) THEN
+          EXECUTE 'SELECT count(*) FROM public.athlete_profiles p WHERE p.athlete_id::text = $1' INTO matched_athlete USING NEW.athlete_id;
         END IF;
-        IF matched <> 1 THEN
-          RAISE EXCEPTION 'parental consent flip matched % athlete profiles', matched;
+        IF EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = 'athlete_profiles' AND column_name = 'user_id'
+        ) THEN
+          EXECUTE 'SELECT count(*) FROM public.athlete_profiles p WHERE p.user_id::text = $1' INTO matched_user USING NEW.athlete_id;
         END IF;
-        IF has_athlete_pk THEN
-          EXECUTE 'UPDATE public.athlete_profiles SET contact_authorized = TRUE WHERE athlete_id::text = $1' USING NEW.athlete_id;
-        ELSIF has_user_id THEN
-          EXECUTE 'UPDATE public.athlete_profiles SET contact_authorized = TRUE WHERE user_id::text = $1' USING NEW.athlete_id;
-        ELSE
-          EXECUTE 'UPDATE public.athlete_profiles SET contact_authorized = TRUE WHERE id::text = $1' USING NEW.athlete_id;
+        IF EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = 'athlete_profiles' AND column_name = 'id'
+        ) THEN
+          EXECUTE 'SELECT count(*) FROM public.athlete_profiles p WHERE p.id::text = $1' INTO matched_id USING NEW.athlete_id;
         END IF;
+        IF matched_athlete = 1 THEN key_hits := key_hits + 1; key_name := 'athlete_id'; END IF;
+        IF matched_user = 1 THEN key_hits := key_hits + 1; key_name := 'user_id'; END IF;
+        IF matched_id = 1 THEN key_hits := key_hits + 1; key_name := 'id'; END IF;
+        IF key_hits <> 1 THEN
+          RAISE EXCEPTION 'parental consent flip matched % athlete key columns', key_hits;
+        END IF;
+        EXECUTE format('UPDATE public.athlete_profiles SET contact_authorized = TRUE WHERE %I::text = $1', key_name)
+          USING NEW.athlete_id;
         GET DIAGNOSTICS flipped = ROW_COUNT;
         IF flipped <> 1 THEN
-          RAISE EXCEPTION 'parental consent flip matched no athlete profile';
+          RAISE EXCEPTION 'parental consent flip matched % athlete profiles', flipped;
         END IF;
         RETURN NEW;
       END;
       $body$
     $fn$;
+    IF to_regclass('public.parental_consents') IS NOT NULL THEN
+      EXECUTE 'DROP TRIGGER IF EXISTS trg_apply_parental_consent ON public.parental_consents';
+      EXECUTE $trg$
+        CREATE TRIGGER trg_apply_parental_consent
+          AFTER INSERT ON public.parental_consents
+          FOR EACH ROW
+          EXECUTE FUNCTION public.fn_apply_parental_consent_authorization()
+      $trg$;
+    END IF;
   END IF;
 
   EXECUTE $fn$
@@ -932,10 +938,11 @@ BEGIN
     SET search_path = public, pg_temp
     AS $body$
     DECLARE
-      has_id boolean;
-      has_user_id boolean;
-      has_athlete_pk boolean;
-      matched integer := 0;
+      key_name text;
+      key_hits integer := 0;
+      matched_athlete integer := 0;
+      matched_user integer := 0;
+      matched_id integer := 0;
       flipped integer := 0;
     BEGIN
       IF auth.uid() IS NULL OR target_athlete IS DISTINCT FROM auth.uid()::text THEN
@@ -943,36 +950,32 @@ BEGIN
           USING ERRCODE = '42501';
       END IF;
       PERFORM set_config('gridiron.consent_write', 'on', true);
-      SELECT EXISTS (
-        SELECT 1 FROM information_schema.columns
-        WHERE table_schema = 'public' AND table_name = 'athlete_profiles' AND column_name = 'id'
-      ) INTO has_id;
-      SELECT EXISTS (
-        SELECT 1 FROM information_schema.columns
-        WHERE table_schema = 'public' AND table_name = 'athlete_profiles' AND column_name = 'user_id'
-      ) INTO has_user_id;
-      SELECT EXISTS (
+      IF EXISTS (
         SELECT 1 FROM information_schema.columns
         WHERE table_schema = 'public' AND table_name = 'athlete_profiles' AND column_name = 'athlete_id'
-      ) INTO has_athlete_pk;
-      matched := 0;
-      IF has_athlete_pk THEN
-        EXECUTE 'SELECT count(*) FROM public.athlete_profiles p WHERE p.athlete_id::text = $1' INTO matched USING target_athlete;
-      ELSIF has_user_id THEN
-        EXECUTE 'SELECT count(*) FROM public.athlete_profiles p WHERE p.user_id::text = $1' INTO matched USING target_athlete;
-      ELSIF has_id THEN
-        EXECUTE 'SELECT count(*) FROM public.athlete_profiles p WHERE p.id::text = $1' INTO matched USING target_athlete;
+      ) THEN
+        EXECUTE 'SELECT count(*) FROM public.athlete_profiles p WHERE p.athlete_id::text = $1' INTO matched_athlete USING target_athlete;
       END IF;
-      IF matched <> 1 THEN
-        RAISE EXCEPTION 'contact authorization revoke matched no athlete profile';
+      IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'athlete_profiles' AND column_name = 'user_id'
+      ) THEN
+        EXECUTE 'SELECT count(*) FROM public.athlete_profiles p WHERE p.user_id::text = $1' INTO matched_user USING target_athlete;
       END IF;
-      IF has_athlete_pk THEN
-        EXECUTE 'UPDATE public.athlete_profiles SET contact_authorized = FALSE WHERE athlete_id::text = $1' USING target_athlete;
-      ELSIF has_user_id THEN
-        EXECUTE 'UPDATE public.athlete_profiles SET contact_authorized = FALSE WHERE user_id::text = $1' USING target_athlete;
-      ELSE
-        EXECUTE 'UPDATE public.athlete_profiles SET contact_authorized = FALSE WHERE id::text = $1' USING target_athlete;
+      IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'athlete_profiles' AND column_name = 'id'
+      ) THEN
+        EXECUTE 'SELECT count(*) FROM public.athlete_profiles p WHERE p.id::text = $1' INTO matched_id USING target_athlete;
       END IF;
+      IF matched_athlete = 1 THEN key_hits := key_hits + 1; key_name := 'athlete_id'; END IF;
+      IF matched_user = 1 THEN key_hits := key_hits + 1; key_name := 'user_id'; END IF;
+      IF matched_id = 1 THEN key_hits := key_hits + 1; key_name := 'id'; END IF;
+      IF key_hits <> 1 THEN
+        RAISE EXCEPTION 'contact authorization revoke matched % athlete key columns', key_hits;
+      END IF;
+      EXECUTE format('UPDATE public.athlete_profiles SET contact_authorized = FALSE WHERE %I::text = $1', key_name)
+        USING target_athlete;
       GET DIAGNOSTICS flipped = ROW_COUNT;
       IF flipped <> 1 THEN
         RAISE EXCEPTION 'contact authorization revoke matched no athlete profile';
@@ -1085,15 +1088,26 @@ DECLARE
   rewritten text := expr;
   alias_name text;
   alias_match text[];
+  iterations integer := 0;
+  before_replace text;
 BEGIN
   IF rewritten IS NULL THEN
     RETURN NULL;
   END IF;
 
+  IF rewritten ~* 'FROM[[:space:]]+(public\.)?users[[:space:]]*,'
+     OR rewritten ~* ',[[:space:]]*(public\.)?users([^a-z0-9_]|$)' THEN
+    RAISE EXCEPTION 'users rewrite refused a comma-join users reference';
+  END IF;
+
   LOOP
+    iterations := iterations + 1;
+    IF iterations > 32 THEN
+      RAISE EXCEPTION 'users rewrite aborted after % alias iterations', iterations;
+    END IF;
     alias_match := regexp_match(
       rewritten,
-      '(?:FROM|JOIN)[[:space:]]+(?:public\.)?users[[:space:]]+(?:AS[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)',
+      '(?:FROM|JOIN)[[:space:]]+(?:public\.)?users\M[[:space:]]+(?:AS[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)',
       'i'
     );
     EXIT WHEN alias_match IS NULL;
@@ -1102,20 +1116,25 @@ BEGIN
       'where', 'join', 'on', 'left', 'right', 'inner', 'outer', 'full', 'cross',
       'group', 'order', 'limit', 'using', 'set', 'returning', 'and', 'or', 'as'
     ]) THEN
+      -- Unaliased `FROM users WHERE` — leave for the unaliased rewrite below.
       EXIT;
     END IF;
+    before_replace := rewritten;
     rewritten := regexp_replace(
       rewritten,
-      'FROM[[:space:]]+(?:public\.)?users[[:space:]]+(?:AS[[:space:]]+)?' || alias_name || '\M',
+      'FROM[[:space:]]+(?:public\.)?users\M[[:space:]]+(?:AS[[:space:]]+)?' || alias_name || '\M',
       'FROM public.users_own_authorization() caller',
       'gi'
     );
     rewritten := regexp_replace(
       rewritten,
-      'JOIN[[:space:]]+(?:public\.)?users[[:space:]]+(?:AS[[:space:]]+)?' || alias_name || '\M',
+      'JOIN[[:space:]]+(?:public\.)?users\M[[:space:]]+(?:AS[[:space:]]+)?' || alias_name || '\M',
       'JOIN public.users_own_authorization() caller',
       'gi'
     );
+    IF rewritten = before_replace THEN
+      RAISE EXCEPTION 'users rewrite made no progress on alias %', alias_name;
+    END IF;
     rewritten := regexp_replace(rewritten, '\m' || alias_name || '\.id\M', 'auth.uid()', 'gi');
     rewritten := regexp_replace(rewritten, '\m' || alias_name || '\.role(::[a-zA-Z0-9_]+)?', 'caller.role', 'gi');
     IF rewritten ~ ('\m' || alias_name || '\.') THEN
@@ -1123,20 +1142,15 @@ BEGIN
     END IF;
   END LOOP;
 
-  IF rewritten ~* 'FROM[[:space:]]+(public\.)?users[[:space:]]*,'
-     OR rewritten ~* ',[[:space:]]*(public\.)?users([^a-z0-9_]|$)' THEN
-    RAISE EXCEPTION 'users rewrite refused a comma-join users reference';
-  END IF;
-
   rewritten := regexp_replace(
     rewritten,
-    'FROM[[:space:]]+(?:public\.)?users(?=[[:space:]]|$|\))',
+    'FROM[[:space:]]+(?:public\.)?users\M(?=[[:space:]]|$|\))',
     'FROM public.users_own_authorization() caller',
     'gi'
   );
   rewritten := regexp_replace(
     rewritten,
-    'JOIN[[:space:]]+(?:public\.)?users(?=[[:space:]]|$|\)|ON)',
+    'JOIN[[:space:]]+(?:public\.)?users\M(?=[[:space:]]|$|\)|ON)',
     'JOIN public.users_own_authorization() caller',
     'gi'
   );
@@ -1197,12 +1211,22 @@ BEGIN
     new_check := public.gridiron_rewrite_users_role_expr(pol.with_check);
     IF coalesce(new_qual, '') ~ 'users(_[0-9]+)?\.role([^a-z0-9_]|$)'
        OR coalesce(new_check, '') ~ 'users(_[0-9]+)?\.role([^a-z0-9_]|$)'
-       OR coalesce(new_qual, '') ~* 'FROM[[:space:]]+(public\.)?users([^a-z0-9_]|$)'
-       OR coalesce(new_check, '') ~* 'FROM[[:space:]]+(public\.)?users([^a-z0-9_]|$)'
-       OR coalesce(new_qual, '') ~* 'JOIN[[:space:]]+(public\.)?users([^a-z0-9_]|$)'
-       OR coalesce(new_check, '') ~* 'JOIN[[:space:]]+(public\.)?users([^a-z0-9_]|$)'
-       OR regexp_replace(coalesce(new_qual, ''), 'caller\.role', '', 'g') ~ '\.role([^a-z0-9_]|$)'
-       OR regexp_replace(coalesce(new_check, ''), 'caller\.role', '', 'g') ~ '\.role([^a-z0-9_]|$)' THEN
+       OR coalesce(new_qual, '') ~* 'FROM[[:space:]]+(public\.)?users\M'
+       OR coalesce(new_check, '') ~* 'FROM[[:space:]]+(public\.)?users\M'
+       OR coalesce(new_qual, '') ~* 'JOIN[[:space:]]+(public\.)?users\M'
+       OR coalesce(new_check, '') ~* 'JOIN[[:space:]]+(public\.)?users\M'
+       OR regexp_replace(
+            regexp_replace(coalesce(new_qual, ''), 'caller\.role', '', 'g'),
+            'auth\.role(\(\))?',
+            '',
+            'g'
+          ) ~ '(^|[^a-z_])\.role([^a-z0-9_]|$)'
+       OR regexp_replace(
+            regexp_replace(coalesce(new_check, ''), 'caller\.role', '', 'g'),
+            'auth\.role(\(\))?',
+            '',
+            'g'
+          ) ~ '(^|[^a-z_])\.role([^a-z0-9_]|$)' THEN
       RAISE EXCEPTION 'users.role rewrite left a users reference on policy %', pol.policyname;
     END IF;
     IF pol.roles IS NOT NULL THEN
@@ -1326,15 +1350,41 @@ BEGIN
       AND (
         coalesce(qual, '') ~ 'users(_[0-9]+)?\.role([^a-z0-9_]|$)'
         OR coalesce(with_check, '') ~ 'users(_[0-9]+)?\.role([^a-z0-9_]|$)'
-        OR coalesce(qual, '') ~* 'FROM[[:space:]]+(public\.)?users([^a-z0-9_]|$)'
-        OR coalesce(with_check, '') ~* 'FROM[[:space:]]+(public\.)?users([^a-z0-9_]|$)'
-        OR coalesce(qual, '') ~* 'JOIN[[:space:]]+(public\.)?users([^a-z0-9_]|$)'
-        OR coalesce(with_check, '') ~* 'JOIN[[:space:]]+(public\.)?users([^a-z0-9_]|$)'
-        OR regexp_replace(coalesce(qual, ''), 'caller\.role', '', 'g') ~ '\.role([^a-z0-9_]|$)'
-        OR regexp_replace(coalesce(with_check, ''), 'caller\.role', '', 'g') ~ '\.role([^a-z0-9_]|$)'
+        OR coalesce(qual, '') ~* 'FROM[[:space:]]+(public\.)?users\M'
+        OR coalesce(with_check, '') ~* 'FROM[[:space:]]+(public\.)?users\M'
+        OR coalesce(qual, '') ~* 'JOIN[[:space:]]+(public\.)?users\M'
+        OR coalesce(with_check, '') ~* 'JOIN[[:space:]]+(public\.)?users\M'
+        OR regexp_replace(
+             regexp_replace(coalesce(qual, ''), 'caller\.role', '', 'g'),
+             'auth\.role(\(\))?',
+             '',
+             'g'
+           ) ~ '(^|[^a-z_])\.role([^a-z0-9_]|$)'
+        OR regexp_replace(
+             regexp_replace(coalesce(with_check, ''), 'caller\.role', '', 'g'),
+             'auth\.role(\(\))?',
+             '',
+             'g'
+           ) ~ '(^|[^a-z_])\.role([^a-z0-9_]|$)'
       )
   ) THEN
     RAISE EXCEPTION 'users.role policy was not rewritten; apply marker left incomplete';
+  END IF;
+  IF to_regclass('public.parental_consents') IS NOT NULL THEN
+    IF to_regprocedure('public.fn_apply_parental_consent_authorization()') IS NULL THEN
+      RAISE EXCEPTION 'parental consent apply function missing; apply marker left incomplete';
+    END IF;
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_trigger t
+      JOIN pg_class c ON c.oid = t.tgrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = 'public'
+        AND c.relname = 'parental_consents'
+        AND t.tgname = 'trg_apply_parental_consent'
+        AND NOT t.tgisinternal
+    ) THEN
+      RAISE EXCEPTION 'parental consent apply trigger missing; apply marker left incomplete';
+    END IF;
   END IF;
   UPDATE public.gridiron_rls_apply_state SET applied = true;
 END $$;

@@ -24,6 +24,7 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 | 2026-12-15 | users.role rewrite missed deparsed policies and rollback was not an inverse | supabase-rls | security | Active |
 | 2026-12-15 | users.role rewrite missed canonical shapes and rollback left dependent policies | supabase-rls | security | Active |
 | 2026-12-15 | Rollback restored a policy subset and rewrite left JOIN users policies | supabase-rls | security | Active |
+| 2026-12-15 | Comma-join hang risk, auth.role false positive, consent multi-key | supabase-rls | security | Active |
 
 ## Entries
 
@@ -299,4 +300,19 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Recurrence Count: 1
 - Status: Active
 - Audit: 2026-12-15, Jonathan, NACHO round-8. Do not merge. Do not apply live.
+
+## [2026-12-15] Comma-join hang risk, auth.role false positive, consent multi-key
+
+- Category: supabase-rls
+- Persona: security
+- File(s): `supabase/migrations/20261215010000_athlete_column_split_and_ingest_rls.sql`, `supabase/rollbacks/20261215010000_athlete_column_split_and_ingest_rls.rollback.sql`, `src/rlsPolicyTestSuite.ts`
+- Root Cause: Alias rewrite could loop without progress on pathological shapes. Final leftover checks treated `auth.role` as a users.role remainder. Zero-grant schemas re-entered snapshot capture and PK-aborted. Consent flip preferred one column while both `athlete_id` and `user_id` could match different rows. `applied=true` could land with a deferred/dead consent trigger. Rollback dropped every policy on every snapshotted table. Function restore used a trailing-statement blacklist.
+- Patch: Comma-join abort runs before the alias loop; iteration and no-progress guards abort hangs. Leftover checks strip `auth.role`. Snapshot capture keys off `apply_state` so zero-grant schemas capture once. Consent flip/revoke require exactly one matching key column. Parental consents require a live apply trigger before `applied=true`. Rollback drops hardened-table policies and snapshotted names only. Function restore whitelists a single CREATE FUNCTION.
+- Red Test: After the first round-9 patch, keyword `WHERE` aborted unaliased `FROM users WHERE`, empty-policy lean rollback was refused as vacuous, and revoke miss text drifted.
+- Green Test: `npm run test:rls-policy` and `npm run test:pre-commit` passed on PostgreSQL 16, including hanging comma-join timeout guard, auth.role apply, and both-column consent refusal.
+- Regression Guard: `test:rls-policy`.
+- Residual Risk: Live apply, live rollback, and CI on the new head are UNVERIFIED. MERGE NO. APPLY NO.
+- Recurrence Count: 1
+- Status: Active
+- Audit: 2026-12-15, Jonathan, NACHO round-9. Do not merge. Do not apply live.
 
