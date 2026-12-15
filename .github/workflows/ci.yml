@@ -89,6 +89,9 @@ jobs:
       - name: No Retired Host Pin Gate
         run: npm run test:no-host-pin
 
+      - name: RLS Policy Static Gate
+        run: npm run test:rls-policy
+
       - name: Production Bundle Verification
         run: npm run build
 

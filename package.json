@@ -29,6 +29,7 @@
     "test:ci-orphans": "tsx src/ciOrphanSuiteTest.ts",
     "test:chrome-smoke": "tsx scripts/chromeSmoke.ts",
     "test:no-host-pin": "tsx src/noHostPinTestSuite.ts",
+    "test:rls-policy": "tsx src/rlsPolicyTestSuite.ts",
     "test:pre-commit": "tsx scripts/runAllPreCommitChecks.ts",
     "test:federov-kernel": "tsx scripts/federov/runFederovKernelTests.ts",
     "federov:issue-plan": "tsx scripts/federov/ciIssuePlanComment.ts",
