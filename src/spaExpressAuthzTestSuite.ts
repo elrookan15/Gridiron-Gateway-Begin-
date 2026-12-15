@@ -651,6 +651,28 @@ async function main(): Promise<void> {
     { schoolId: "cfbd-1" },
   );
   check("revoked consent does not unlock messaging facts", revokedFacts.hasParentalConsent === false);
+  const staleVerified = messagingFactsFromServer(
+    [
+      {
+        athleteId: "athlete-1",
+        minorSafetyStatus: "VERIFIED",
+        athleteAge: 16,
+        schoolId: "cfbd-1",
+        consentScope: ["Messaging Consent"],
+      },
+      {
+        athleteId: "athlete-1",
+        minorSafetyStatus: "VERIFIED",
+        athleteAge: 16,
+        schoolId: "cfbd-1",
+        consentScope: ["Messaging Consent"],
+        revokedAt: "2026-12-02T00:00:00.000Z",
+      },
+    ],
+    "athlete-1",
+    { schoolId: "cfbd-1" },
+  );
+  check("a later revocation clears an earlier verified consent", staleVerified.hasParentalConsent === false && staleVerified.athleteAge === null);
 
   const expiredFacts = messagingFactsFromServer(
     [{
@@ -724,7 +746,7 @@ async function main(): Promise<void> {
   check("consent persist is wired", serverSource.includes("persistParentConsentAttestation("));
   check("websocket connect does not fabricate telemetry", !serverSource.includes("currentSpeedMph: 22.8"));
   check("json parser runs after the pre-auth rate limit", serverSource.indexOf("preAuthRateLimit(req, res, next)") < serverSource.indexOf('express.json({ limit: "2mb" })'));
-  check("escrow release claims a funded row before returning RELEASED", serverSource.includes("claimEscrowRelease(") && serverSource.includes("ESCROW_NOT_PERSISTED"));
+  check("escrow release commits the audit with the release claim", serverSource.includes("releaseEscrowWithAudit(") && serverSource.includes("ESCROW_NOT_PERSISTED"));
   check("escrow release rejects a second in-flight claim", serverSource.includes("ESCROW_RELEASE_IN_FLIGHT"));
   check("websocket upgrades are capped before token verification finishes", serverSource.includes("PENDING_WS_UPGRADES"));
   check("telemetry broadcast does not invent a speed", !serverSource.includes("maxVelocity || 22.8") && !serverSource.includes("load || 512.0"));

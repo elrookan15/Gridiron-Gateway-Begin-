@@ -38,6 +38,26 @@ export async function persistParentConsentAttestation(
   return { ok: true, upserted: 1 };
 }
 
+export async function revokeParentConsentAttestations(
+  athleteId: string,
+  schoolId: string,
+  revokedAt: string,
+): Promise<PersistResult> {
+  const client = getServiceRoleClient();
+  if (!client) {
+    return { ok: false, upserted: 0, error: "SUPABASE_SERVICE_ROLE_KEY unset — consent revocation was not persisted." };
+  }
+  const { data, error } = await client
+    .from("parent_consent_attestations")
+    .update({ revoked_at: revokedAt })
+    .eq("athlete_id", athleteId)
+    .eq("school_id", schoolId)
+    .is("revoked_at", null)
+    .select("id");
+  if (error) return { ok: false, upserted: 0, error: error.message };
+  return { ok: true, upserted: data?.length ?? 0 };
+}
+
 export async function listParentConsentAttestations(): Promise<ParentConsentAttestation[]> {
   const client = getServiceRoleClient();
   if (!client) return [];

@@ -86,7 +86,10 @@ function normalizeTier(raw: string): CanonicalProgramRecord["classification"] {
   return "juco";
 }
 
-export function parseSchoolsCsv(csvText: string): SchoolsCsvImportResult {
+export function parseSchoolsCsv(
+  csvText: string,
+  options: { writeArtifact?: boolean } = {},
+): SchoolsCsvImportResult {
   const rows = parseCsv(csvText);
   const errors: string[] = [];
   if (rows.length < 2) {
@@ -206,13 +209,15 @@ export function parseSchoolsCsv(csvText: string): SchoolsCsvImportResult {
     });
   });
 
-  const artifactPath = writeJsonArtifact("schools_csv_import.json", {
-    importedAt,
-    programs,
-    coaches,
-    errors,
-    duplicatesSkipped,
-  });
+  const artifactPath = options.writeArtifact === false
+    ? ""
+    : writeJsonArtifact("schools_csv_import.json", {
+        importedAt,
+        programs,
+        coaches: coaches.map((coach) => ({ ...coach, email: null, officePhone: null })),
+        errors,
+        duplicatesSkipped,
+      });
 
   return {
     importedAt,

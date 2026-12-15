@@ -55,6 +55,58 @@ CREATE TABLE IF NOT EXISTS public.rallysafe_escrow_audit (
 );
 ALTER TABLE public.rallysafe_escrow_audit ENABLE ROW LEVEL SECURITY;
 
+CREATE OR REPLACE FUNCTION public.rallysafe_release_with_audit(
+  p_campaign_id text,
+  p_held_cents integer,
+  p_amount_cents integer,
+  p_school_id text,
+  p_disbursed_cents integer,
+  p_milestone_id text,
+  p_officer_id text,
+  p_transfer_id text
+) RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+  claimed integer := 0;
+BEGIN
+  INSERT INTO public.rallysafe_escrow_audit (
+    campaign_id, milestone_id, officer_id, transfer_id, school_id, status
+  ) VALUES (
+    p_campaign_id, p_milestone_id, p_officer_id, p_transfer_id, p_school_id, 'RELEASE_PENDING'
+  );
+
+  UPDATE public.rallysafe_escrow_campaigns
+  SET escrow_status = 'RELEASED',
+      disbursed_cents = p_disbursed_cents,
+      held_cents = 0,
+      updated_at = NOW()
+  WHERE campaign_id = p_campaign_id
+    AND escrow_status = 'FUNDED'
+    AND held_cents = p_held_cents
+    AND amount_usd_cents = p_amount_cents
+    AND clearinghouse_status = 'CLEARED'
+    AND stripe_milestone_verified = true
+    AND school_id = p_school_id
+    AND held_cents > 0;
+  GET DIAGNOSTICS claimed = ROW_COUNT;
+  IF claimed <> 1 THEN
+    RAISE EXCEPTION 'ESCROW_RELEASE_CONFLICT';
+  END IF;
+
+  UPDATE public.rallysafe_escrow_audit
+  SET status = 'RELEASED'
+  WHERE campaign_id = p_campaign_id
+    AND transfer_id = p_transfer_id
+    AND status = 'RELEASE_PENDING';
+  RETURN true;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.rallysafe_release_with_audit(text, integer, integer, text, integer, text, text, text) FROM PUBLIC, anon, authenticated;
+
 DO $$
 BEGIN
   IF to_regclass('public.combine_laser_entries') IS NOT NULL THEN

@@ -22,6 +22,7 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 | 2026-12-15 | Express tenant reads and writes crossed schools | security | integration | Active |
 | 2026-12-15 | Express escrow, clearance, and tenant claims failed open | security | integration | Active |
 | 2026-12-15 | CSV rewrite, RAM escrow, and forgeable clearance attribution | security | integration | Active |
+| 2026-12-15 | Webhook claim, escrow audit, CSV artifact, and consent binding failed open | security | integration | Active |
 
 ## Entries
 
@@ -250,3 +251,17 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Recurrence Count: 1
 - Status: Active
 - Audit: 2026-12-15, Jonathan, NACHO round-5. Do not merge. Do not apply live.
+
+## [2026-12-15] Webhook claim, escrow audit, CSV artifact, and consent binding failed open
+- Category: security
+- Persona: integration
+- File(s): `server.ts`, `src/lib/escrowPersist.ts`, `src/lib/directoryPersist.ts`, `src/schoolsCsvImport.ts`, `src/apiAuthorization.ts`, `supabase/migrations/20261215030000_parent_consent_attestations.sql`
+- Root Cause: Stripe events were claimed before apply, escrow audit committed after release, CSV wrote coach PII before authorization, trusted locks and CSV coaches fell back to RAM, consent could first-claim an unbound athlete, and revocation did not clear an earlier verified row.
+- Patch: Record the Stripe event only after apply. Refuse a non-RELEASED overwrite of RELEASED. Commit release and audit in `rallysafe_release_with_audit`. Authorize CSV before any artifact. Fail closed and backfill trusted locks. Bind only non-CSV directory coaches. Insert-only athlete school claims. Revoke route and revocation wins over an earlier verified row.
+- Red Test: The round-6 behavior suite on `f77e734` failed 4 checks: CSV returned 403 instead of fail-closed lock unavailability, the rejected CSV wrote coach contact fields to disk, the audit endpoint returned RAM campaigns, and an officer consent write returned 200 for an unbound athlete. The webhook retry check passed on that head because the event store was unread without a service role; claim-before-apply under a live store was not reproduced.
+- Green Test: `npx tsc --noEmit` exited 0. `npm run test:spa-express-auth` and `npm run test:pre-commit` passed. Behavior checks covered webhook retry after 503, CSV fail-closed without locks, no pre-auth PII artifact, audit 503 without RAM, laser badge not minted, officer unbound consent 403, and unbound message 403.
+- Regression Guard: `src/spaExpressBehaviorTestSuite.ts`.
+- Residual Risk: Live Postgres CAS, transactional release, and hosted Stripe retries are UNVERIFIED. The consent migration was not applied. Websocket second-verification cap was not exercised with a live socket. Several authz checks still read source text.
+- Recurrence Count: 1
+- Status: Active
+- Audit: 2026-12-15, Jonathan, NACHO round-6. Do not merge. Do not apply live.

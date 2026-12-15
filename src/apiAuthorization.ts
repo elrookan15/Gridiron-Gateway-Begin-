@@ -52,6 +52,7 @@ const POLICIES: readonly RoutePolicy[] = [
   { methods: ["POST"], pattern: "/api/v1/combines/laser-readings", roles: COACHES, ops: false, schoolScoped: true, athleteSelf: false },
   { methods: ["GET"], pattern: "/api/v1/combines/laser-entries", roles: STAFF, ops: false, schoolScoped: false, athleteSelf: false },
   { methods: ["POST"], pattern: "/api/v1/compliance/parent-consent", roles: ["ATHLETE_RECRUIT", "COMPLIANCE_OFFICER"], ops: false, schoolScoped: true, athleteSelf: true },
+  { methods: ["POST"], pattern: "/api/v1/compliance/parent-consent/revoke", roles: ["ATHLETE_RECRUIT", "COMPLIANCE_OFFICER"], ops: false, schoolScoped: true, athleteSelf: true },
   { methods: ["GET"], pattern: "/api/v1/compliance/parent-consent", roles: ["COMPLIANCE_OFFICER", "ATHLETE_RECRUIT"], ops: false, schoolScoped: true, athleteSelf: false },
   { methods: ["POST"], pattern: "/api/compliance/run-tests", roles: ["COMPLIANCE_OFFICER"], ops: false, schoolScoped: false, athleteSelf: false },
   { methods: ["POST"], pattern: "/api/ai/draft-email", roles: COACHES, ops: false, schoolScoped: true, athleteSelf: false },
@@ -219,7 +220,7 @@ export interface ConsentFactContext {
 }
 
 function consentRecordActive(record: ConsentFactRecord, context: ConsentFactContext | undefined): boolean {
-  if (!context) return true;
+  if (!context) return !record.revokedAt;
   if (!schoolClaimsMatch(context.schoolId, record.schoolId)) return false;
   if (record.revokedAt) return false;
   if (record.expiresAt) {
@@ -236,11 +237,13 @@ export function messagingFactsFromServer(
   athleteId: string,
   context?: ConsentFactContext,
 ): { athleteAge: number | null; hasParentalConsent: boolean } {
-  const scoped = records.filter((record) => record.athleteId === athleteId && consentRecordActive(record, context));
+  const athleteRows = records.filter((record) => record.athleteId === athleteId);
+  const latestRevoked = athleteRows.some((record) => Boolean(record.revokedAt));
+  const scoped = athleteRows.filter((record) => consentRecordActive(record, context));
   const ageRow = scoped.find((record) => Number.isInteger(record.athleteAge));
   return {
-    athleteAge: ageRow?.athleteAge ?? null,
-    hasParentalConsent: scoped.some((record) => consentStatusVerified(record.minorSafetyStatus)),
+    athleteAge: latestRevoked ? null : ageRow?.athleteAge ?? null,
+    hasParentalConsent: !latestRevoked && scoped.some((record) => consentStatusVerified(record.minorSafetyStatus)),
   };
 }
 
@@ -352,7 +355,7 @@ export function clearanceAttribution(
     return { ok: true, coachId: userId };
   }
   if (normalized === "COMPLIANCE_OFFICER") {
-    if (!clearanceCoachAllowed(coaches, requestedCoachId, schoolId)) return { ok: false, coachId: "" };
+    if (!verifiedDirectoryCoach(coaches, requestedCoachId, schoolId)) return { ok: false, coachId: "" };
     return { ok: true, coachId: requestedCoachId };
   }
   return { ok: false, coachId: "" };
@@ -368,6 +371,20 @@ export function namespaceCsvCoachId(tenantSchoolId: string, coachId: string): st
 
 export function csvCoachPublishAllowed(dataSource: string | null | undefined): boolean {
   return dataSource === "sidearm_scrape" || dataSource === "cfbd";
+}
+
+export function csvMintedCoachId(coachId: string): boolean {
+  const value = coachId.trim().toLowerCase();
+  return value.includes("csv-coach-") || value.startsWith("csv-");
+}
+
+export function verifiedDirectoryCoach(
+  coaches: readonly { coachId: string; schoolId: string }[],
+  coachId: string,
+  schoolId: string | null,
+): boolean {
+  if (csvMintedCoachId(coachId)) return false;
+  return clearanceCoachAllowed(coaches, coachId, schoolId);
 }
 
 export function webhookFundingAllowed(escrowStatus: string): boolean {
@@ -389,7 +406,7 @@ export function athleteMessageCoachAllowed(
   coachId: string,
   athleteSchoolId: string | null,
 ): boolean {
-  return clearanceCoachAllowed(coaches, coachId, athleteSchoolId);
+  return verifiedDirectoryCoach(coaches, coachId, athleteSchoolId);
 }
 
 export function releaseMilestoneAllowed(

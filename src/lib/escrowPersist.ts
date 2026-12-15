@@ -96,11 +96,28 @@ export async function persistEscrowCampaign(
     };
   }
 
-  const { error } = await client
+  const current = await client
     .from("rallysafe_escrow_campaigns")
-    .upsert(toRow(campaign), { onConflict: "campaign_id" });
-
+    .select("escrow_status")
+    .eq("campaign_id", campaign.campaignId)
+    .maybeSingle();
+  if (current.error) return { ok: false, upserted: 0, error: current.error.message };
+  if (current.data?.escrow_status === "RELEASED" && campaign.escrowStatus !== "RELEASED") {
+    return { ok: false, upserted: 0, error: "ESCROW_RELEASED_GUARD" };
+  }
+  if (!current.data) {
+    const inserted = await client.from("rallysafe_escrow_campaigns").insert(toRow(campaign));
+    if (inserted.error) return { ok: false, upserted: 0, error: inserted.error.message };
+    return { ok: true, upserted: 1 };
+  }
+  const { data, error } = await client
+    .from("rallysafe_escrow_campaigns")
+    .update(toRow(campaign))
+    .eq("campaign_id", campaign.campaignId)
+    .neq("escrow_status", "RELEASED")
+    .select("campaign_id");
   if (error) return { ok: false, upserted: 0, error: error.message };
+  if (!data || data.length !== 1) return { ok: false, upserted: 0, error: "ESCROW_RELEASED_GUARD" };
   return { ok: true, upserted: 1 };
 }
 
@@ -140,7 +157,22 @@ export async function claimEscrowRelease(
   return { ok: true, upserted: 1 };
 }
 
-export async function claimStripeEvent(eventId: string): Promise<PersistResult> {
+export async function stripeEventAlreadyApplied(eventId: string): Promise<PersistResult & { replay?: boolean }> {
+  const client = getServiceRoleClient();
+  if (!client) {
+    return { ok: false, upserted: 0, error: "SUPABASE_SERVICE_ROLE_KEY unset — webhook event was not read." };
+  }
+  const { data, error } = await client
+    .from("rallysafe_stripe_events")
+    .select("event_id")
+    .eq("event_id", eventId)
+    .maybeSingle();
+  if (error) return { ok: false, upserted: 0, error: error.message };
+  if (data?.event_id) return { ok: true, upserted: 0, replay: true };
+  return { ok: true, upserted: 0, replay: false };
+}
+
+export async function recordStripeEvent(eventId: string): Promise<PersistResult> {
   const client = getServiceRoleClient();
   if (!client) {
     return { ok: false, upserted: 0, error: "SUPABASE_SERVICE_ROLE_KEY unset — webhook event was not persisted." };
@@ -151,6 +183,44 @@ export async function claimStripeEvent(eventId: string): Promise<PersistResult> 
     return { ok: false, upserted: 0, error: duplicate ? "STRIPE_EVENT_REPLAY" : error.message };
   }
   return { ok: true, upserted: 1 };
+}
+
+export async function releaseEscrowWithAudit(entry: {
+  campaign: EscrowCampaignRecord;
+  milestoneId: string;
+  officerId: string;
+  transferId: string;
+  schoolId: string | null;
+}): Promise<PersistResult> {
+  const client = getServiceRoleClient();
+  if (!client) {
+    return { ok: false, upserted: 0, error: "SUPABASE_SERVICE_ROLE_KEY unset — escrow release was not persisted." };
+  }
+  const { data, error } = await client.rpc("rallysafe_release_with_audit", {
+    p_campaign_id: entry.campaign.campaignId,
+    p_held_cents: entry.campaign.heldCents ?? 0,
+    p_amount_cents: entry.campaign.amountUsdCents,
+    p_school_id: entry.campaign.schoolId ?? "",
+    p_disbursed_cents: entry.campaign.disbursedCents ?? 0,
+    p_milestone_id: entry.milestoneId,
+    p_officer_id: entry.officerId,
+    p_transfer_id: entry.transferId,
+  });
+  if (error) return { ok: false, upserted: 0, error: error.message };
+  if (data !== true && data !== 1) return { ok: false, upserted: 0, error: "ESCROW_RELEASE_CONFLICT" };
+  return { ok: true, upserted: 1 };
+}
+
+export async function listEscrowAudit(schoolId: string | null): Promise<Record<string, unknown>[]> {
+  const client = getServiceRoleClient();
+  if (!client || !schoolId) return [];
+  const { data, error } = await client
+    .from("rallysafe_escrow_audit")
+    .select("id, campaign_id, milestone_id, officer_id, transfer_id, school_id, status, created_at")
+    .eq("school_id", schoolId)
+    .order("created_at", { ascending: false });
+  if (error || !data) return [];
+  return data as Record<string, unknown>[];
 }
 
 export async function persistEscrowAudit(entry: {

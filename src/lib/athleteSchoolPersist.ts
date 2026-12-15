@@ -12,12 +12,22 @@ export async function persistAthleteSchoolBinding(
   if (!client) {
     return { ok: false, upserted: 0, error: "SUPABASE_SERVICE_ROLE_KEY unset — athlete school RAM only." };
   }
-  const { error } = await client.from("athlete_school_bindings").upsert({
+  const existing = await fetchAthleteSchoolBinding(athleteId);
+  if (existing && existing !== schoolId) {
+    return { ok: false, upserted: 0, error: "ATHLETE_SCHOOL_CLAIMED" };
+  }
+  if (existing === schoolId) return { ok: true, upserted: 0 };
+  const { error } = await client.from("athlete_school_bindings").insert({
     athlete_id: athleteId,
     school_id: schoolId,
     updated_at: new Date().toISOString(),
   });
-  if (error) return { ok: false, upserted: 0, error: error.message };
+  if (error) {
+    const raced = await fetchAthleteSchoolBinding(athleteId);
+    if (raced && raced !== schoolId) return { ok: false, upserted: 0, error: "ATHLETE_SCHOOL_CLAIMED" };
+    if (raced === schoolId) return { ok: true, upserted: 0 };
+    return { ok: false, upserted: 0, error: error.message };
+  }
   return { ok: true, upserted: 1 };
 }
 
