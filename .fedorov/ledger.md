@@ -20,6 +20,7 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 | 2026-12-15 | Express authz left consent, aliases, sockets, and tenant lists open | security | integration | Active |
 | 2026-12-15 | Messaging, sockets, and audit still trusted client tenant claims | security | integration | Active |
 | 2026-12-15 | Express tenant reads and writes crossed schools | security | integration | Active |
+| 2026-12-15 | Express escrow, clearance, and tenant claims failed open | security | integration | Active |
 
 ## Entries
 
@@ -218,3 +219,18 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Recurrence Count: 1
 - Status: Active
 - Audit: 2026-12-15, Jonathan, NACHO round-3 review. Do not merge. Do not apply live.
+
+## [2026-12-15] Express escrow, clearance, and tenant claims failed open
+
+- Category: security
+- Persona: integration
+- File(s): `server.ts`, `src/apiAuthorization.ts`, `src/serverSecurity.ts`, `src/lib/escrowPersist.ts`, `src/lib/athleteSchoolPersist.ts`, `src/lib/supabaseJwt.ts`, `supabase/migrations/20261215030000_parent_consent_attestations.sql`, `docs/live-supabase-ops.md`, `src/spaExpressAuthzTestSuite.ts`
+- Root Cause: Escrow release accepted any non-RELEASED status, had no compare-and-set, and returned 200 when persist failed. An empty coach directory allowed any clearance coach id, and officers could omit a bound coach id. Athlete school bindings lived only in RAM. Laser posts trusted any athlete name and listed every tenant. Websocket upgrades were uncapped until verification finished. Limiter eviction dropped live keys. BioScan broadcast substituted invented speed and load. CSV ids and bare school digits did not match live claims.
+- Patch: Release only FUNDED rows with held cents, claim the row with `escrow_status = FUNDED` and `held_cents > 0`, and return 503 or 409 instead of RELEASED when persist fails. Clearance requires a directory row that binds the coach to the caller school. Persist athlete school bindings. Scope laser lists to the caller school. Cap pending websocket upgrades. Keep in-window limiter keys. Broadcast stored telemetry, including zero. Normalize bare CFBD digits and rewrite tenant CSV rows onto the caller school.
+- Red Test: Pre-patch `clearanceCoachAllowed` returned true when the school had no directory coaches. `releaseMilestoneAllowed` accepted `AWAITING_FUNDING`. `server.ts` at `af9a282` broadcast `maxVelocity || 22.8` and capped only `ACTIVE_WS_CLIENTS`.
+- Green Test: `npx tsc --noEmit` exited 0. `npm run test:spa-express-auth` passed, including clearance fail-closed, FUNDED milestone, escrow persist checks, pending upgrade cap, stored telemetry, laser school filter, CSV tenant rewrite, limiter cap, and migrate-before-deploy runbook.
+- Regression Guard: `test:spa-express-auth` in CI.
+- Residual Risk: `20261215030000_parent_consent_attestations.sql` was not applied. Hosted CAS, live JWT `school_id` values, and production consent 503 before migration are UNVERIFIED. Merge does not apply the migration. Deploying Express before an operator applies it leaves production consent writes unavailable.
+- Recurrence Count: 1
+- Status: Active
+- Audit: 2026-12-15, Jonathan, NACHO round-4. Do not merge. Do not apply live.

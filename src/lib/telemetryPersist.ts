@@ -25,6 +25,8 @@ export interface LaserCombineRecord {
   broadJumpInches: number;
   badge: string;
   timestamp: string;
+  athleteId?: string;
+  schoolId?: string;
 }
 
 export async function persistBioscanTelemetry(

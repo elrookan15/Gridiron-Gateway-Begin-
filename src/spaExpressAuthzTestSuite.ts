@@ -26,6 +26,7 @@ import {
   clearanceCoachAllowed,
   athleteMessageCoachAllowed,
   releaseMilestoneAllowed,
+  schoolClaimsMatch,
 } from "./apiAuthorization";
 import {
   apiAuthGate,
@@ -160,6 +161,18 @@ async function main(): Promise<void> {
     }),
   );
   check("coach cannot clear messages for another school", otherSchool.status === 403 && !otherSchool.nextCalled);
+
+  const officerClearance = invokeAuthz(
+    fakeReq({
+      method: "POST",
+      path: "/api/v1/compliance/messaging-clearance",
+      role: "COMPLIANCE_OFFICER",
+      userId: "officer-1",
+      schoolId: "cfbd-1",
+      body: { schoolId: "cfbd-1", athleteId: "athlete-1" },
+    }),
+  );
+  check("officer clearance without a coach id is denied", officerClearance.status === 403 && !officerClearance.nextCalled);
 
   const positionEscrow = invokeAuthz(
     fakeReq({
@@ -678,16 +691,23 @@ async function main(): Promise<void> {
   );
 
   check(
-    "empty coach directory does not block a school-bound clearance coach",
-    athleteMessageCoachAllowed([], "coach-live", "cfbd-1") &&
+    "empty coach directory denies clearance",
+    !clearanceCoachAllowed([], "coach-live", "cfbd-1") &&
+      clearanceCoachAllowed([{ coachId: "coach-1", schoolId: "cfbd-1" }], "coach-1", "cfbd-1") &&
       clearanceCoachAllowed([{ coachId: "coach-1", schoolId: "cfbd-1" }], "coach-9", "cfbd-1") === false,
   );
 
   check(
-    "escrow release accepts only the pending milestone",
+    "escrow release accepts only a funded campaign and the pending milestone",
     releaseMilestoneAllowed("esc-1", "esc-1-pending", "FUNDED", 5000) &&
+      !releaseMilestoneAllowed("esc-1", "esc-1-pending", "AWAITING_FUNDING", 5000) &&
       !releaseMilestoneAllowed("esc-1", "esc-1-paid", "FUNDED", 5000) &&
       !releaseMilestoneAllowed("esc-1", "esc-1-pending", "RELEASED", 0),
+  );
+
+  check(
+    "school claims normalize bare CFBD digits",
+    schoolClaimsMatch("331", "cfbd-331") && !schoolClaimsMatch("cfbd-331", "cfbd-9"),
   );
 
   const serverSource = await import("node:fs").then((fs) => fs.readFileSync(new URL("../server.ts", import.meta.url), "utf8"));
@@ -698,6 +718,19 @@ async function main(): Promise<void> {
   check("consent persist is wired", serverSource.includes("persistParentConsentAttestation("));
   check("websocket connect does not fabricate telemetry", !serverSource.includes("currentSpeedMph: 22.8"));
   check("json parser runs after the pre-auth rate limit", serverSource.indexOf("preAuthRateLimit(req, res, next)") < serverSource.indexOf('express.json({ limit: "2mb" })'));
+  check("escrow release claims a funded row before returning RELEASED", serverSource.includes("claimEscrowRelease(") && serverSource.includes("ESCROW_NOT_PERSISTED"));
+  check("escrow release rejects a second in-flight claim", serverSource.includes("ESCROW_RELEASE_IN_FLIGHT"));
+  check("websocket upgrades are capped before token verification finishes", serverSource.includes("PENDING_WS_UPGRADES"));
+  check("telemetry broadcast does not invent a speed", !serverSource.includes("maxVelocity || 22.8") && !serverSource.includes("load || 512.0"));
+  check("athlete school bindings are read after restart", serverSource.includes("athleteSchoolIdFor(") && serverSource.includes("fetchAthleteSchoolBinding"));
+  check("laser entries stay on the caller school", serverSource.includes("schoolClaimsMatch(entry.schoolId"));
+  check("tenant CSV rows bind to the caller school claim", serverSource.includes("id: tenantSchoolId"));
+  const limiterSource = await import("node:fs").then((fs) => fs.readFileSync(new URL("./serverSecurity.ts", import.meta.url), "utf8"));
+  check("limiter eviction does not drop an active key to admit a new one", limiterSource.includes("if (recent.length === 0) hits.delete(key)") && limiterSource.includes("hits.size >= RATE_LIMIT_KEY_CAP"));
+  const jwtSource = await import("node:fs").then((fs) => fs.readFileSync(new URL("./lib/supabaseJwt.ts", import.meta.url), "utf8"));
+  check("JWT school claim normalizes app_metadata.school_id", jwtSource.includes("normalizeJwtSchoolId") && jwtSource.includes("app_metadata?.school_id"));
+  const opsDoc = await import("node:fs").then((fs) => fs.readFileSync(new URL("../docs/live-supabase-ops.md", import.meta.url), "utf8"));
+  check("ops runbook says migrate consent tables before deploy", opsDoc.includes("Apply `20261215030000_parent_consent_attestations.sql` before deploying"));
 
   if (failures > 0) {
     console.error(`spa express authz suite failed: ${failures}`);

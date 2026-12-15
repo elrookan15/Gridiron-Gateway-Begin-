@@ -104,6 +104,37 @@ export async function persistEscrowCampaign(
   return { ok: true, upserted: 1 };
 }
 
+/** Compare-and-set: release only a FUNDED campaign that still holds funds. */
+export async function claimEscrowRelease(
+  campaign: EscrowCampaignRecord,
+): Promise<PersistResult> {
+  const client = getServiceRoleClient();
+  if (!client) {
+    return {
+      ok: false,
+      upserted: 0,
+      error: "SUPABASE_SERVICE_ROLE_KEY unset — escrow release was not persisted.",
+    };
+  }
+  const { data, error } = await client
+    .from("rallysafe_escrow_campaigns")
+    .update({
+      escrow_status: "RELEASED",
+      disbursed_cents: campaign.disbursedCents ?? 0,
+      held_cents: 0,
+      updated_at: new Date().toISOString(),
+    })
+    .eq("campaign_id", campaign.campaignId)
+    .eq("escrow_status", "FUNDED")
+    .gt("held_cents", 0)
+    .select("campaign_id");
+  if (error) return { ok: false, upserted: 0, error: error.message };
+  if (!data || data.length !== 1) {
+    return { ok: false, upserted: 0, error: "ESCROW_RELEASE_CONFLICT" };
+  }
+  return { ok: true, upserted: 1 };
+}
+
 export async function listEscrowCampaigns(): Promise<EscrowCampaignRecord[]> {
   const client = getServiceRoleClient();
   if (!client) return [];

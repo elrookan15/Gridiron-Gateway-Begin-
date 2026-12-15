@@ -232,14 +232,6 @@ function pruneRateLimitMap(hits: Map<string, number[]>, windowStart: number): vo
     if (recent.length === 0) hits.delete(key);
     else hits.set(key, recent);
   }
-  if (hits.size <= RATE_LIMIT_KEY_CAP) return;
-  let dropped = 0;
-  const overflow = hits.size - RATE_LIMIT_KEY_CAP;
-  for (const key of hits.keys()) {
-    hits.delete(key);
-    dropped += 1;
-    if (dropped >= overflow) break;
-  }
 }
 
 export function createRateLimiter(options: { windowMs: number; max: number; name: string }) {
@@ -251,6 +243,13 @@ export function createRateLimiter(options: { windowMs: number; max: number; name
     const windowStart = now - options.windowMs;
     pruneRateLimitMap(hits, windowStart);
     const recent = (hits.get(key) || []).filter((t) => t > windowStart);
+    if (!hits.has(key) && hits.size >= RATE_LIMIT_KEY_CAP) {
+      res.status(429).json({
+        error: "RATE_LIMITED",
+        message: "Too many requests. Try again shortly.",
+      });
+      return;
+    }
 
     if (recent.length >= options.max) {
       res.status(429).json({
@@ -280,6 +279,10 @@ export function createSocketRateLimiter(options: { windowMs: number; max: number
     hits.set(key, recent);
     return true;
   };
+}
+
+export function rateLimitMapSizeForTests(hits: Map<string, number[]>): number {
+  return hits.size;
 }
 
 export const ALLOWED_CONTACT_METHODS = ["written", "electronic", "call", "in_person"] as const;

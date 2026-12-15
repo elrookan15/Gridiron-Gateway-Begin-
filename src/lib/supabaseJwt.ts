@@ -15,6 +15,21 @@ function jwtVerifierConfig(): { url: string; anonKey: string } | null {
   return { url, anonKey };
 }
 
+/**
+ * Live school claim: app_metadata.school_id, a non-empty string.
+ * Bare CFBD digits normalize to `cfbd-<digits>`. Any other string is kept exact.
+ * user_metadata is not read.
+ */
+export function normalizeJwtSchoolId(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) return `cfbd-${trimmed}`;
+  const cfbd = /^cfbd-(\d+)$/i.exec(trimmed);
+  if (cfbd) return `cfbd-${cfbd[1]}`;
+  return trimmed;
+}
+
 export function isSupabaseJwtVerifierConfigured(): boolean {
   return jwtVerifierConfig() !== null;
 }
@@ -45,6 +60,6 @@ export async function verifySupabaseAccessToken(token: string): Promise<Supabase
     ok: true,
     userId: data.user.id,
     gatewayRole: typeof roleValue === "string" ? roleValue : null,
-    schoolId: typeof schoolValue === "string" && schoolValue.trim() ? schoolValue.trim() : null,
+    schoolId: normalizeJwtSchoolId(schoolValue),
   };
 }

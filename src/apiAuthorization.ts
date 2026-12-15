@@ -220,7 +220,7 @@ export interface ConsentFactContext {
 
 function consentRecordActive(record: ConsentFactRecord, context: ConsentFactContext | undefined): boolean {
   if (!context) return true;
-  if (!context.schoolId || record.schoolId !== context.schoolId) return false;
+  if (!schoolClaimsMatch(context.schoolId, record.schoolId)) return false;
   if (record.revokedAt) return false;
   if (record.expiresAt) {
     const expires = Date.parse(record.expiresAt);
@@ -255,7 +255,7 @@ export function consentWriteAllowed(
   if (!athleteId || !callerSchoolId) return false;
   if (normalized === "ATHLETE_RECRUIT") return callerUserId === athleteId;
   if (normalized !== "COMPLIANCE_OFFICER") return false;
-  return Boolean(athleteSchoolId) && athleteSchoolId === callerSchoolId;
+  return schoolClaimsMatch(athleteSchoolId, callerSchoolId);
 }
 
 export function telemetryReadAllowed(
@@ -268,8 +268,7 @@ export function telemetryReadAllowed(
   const normalized = parseGatewayStaffRole(role);
   if (!normalized || !userId || !athleteId) return false;
   if (normalized === "ATHLETE_RECRUIT") return userId === athleteId;
-  if (!schoolId || !athleteSchoolId) return false;
-  return schoolId === athleteSchoolId;
+  return schoolClaimsMatch(schoolId, athleteSchoolId);
 }
 
 export function csvImportDecision(
@@ -281,8 +280,8 @@ export function csvImportDecision(
 ): { ok: boolean; error: string } {
   if (!ops) {
     if (!tenantSchoolId) return { ok: false, error: "TENANT_REQUIRED" };
-    const foreignProgram = programs.some((program) => program.id !== tenantSchoolId);
-    const foreignCoach = coaches.some((coach) => coach.schoolId !== tenantSchoolId);
+    const foreignProgram = programs.some((program) => !schoolClaimsMatch(program.id, tenantSchoolId));
+    const foreignCoach = coaches.some((coach) => !schoolClaimsMatch(coach.schoolId, tenantSchoolId));
     if (foreignProgram || foreignCoach) return { ok: false, error: "TENANT_MISMATCH" };
   }
   const trusted = new Set(
@@ -304,11 +303,28 @@ export function directorySnapshotForTenant<
 ): { programs: TProgram[]; coaches: TCoach[] } {
   if (!schoolId) return { programs: [], coaches: [] };
   return {
-    programs: programs.filter((program) => program.id === schoolId),
+    programs: programs.filter((program) => schoolClaimsMatch(program.id, schoolId)),
     coaches: coaches
-      .filter((coach) => coach.schoolId === schoolId)
+      .filter((coach) => schoolClaimsMatch(coach.schoolId, schoolId))
       .map((coach) => ({ ...coach, email: null, officePhone: null })),
   };
+}
+
+/** Bare CFBD digits and `cfbd-<digits>` compare as the same tenant. Other ids stay exact. */
+export function normalizeSchoolClaim(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) return `cfbd-${trimmed}`;
+  const cfbd = /^cfbd-(\d+)$/i.exec(trimmed);
+  if (cfbd) return `cfbd-${cfbd[1]}`;
+  return trimmed;
+}
+
+export function schoolClaimsMatch(left: string | null | undefined, right: string | null | undefined): boolean {
+  const normalizedLeft = normalizeSchoolClaim(left);
+  const normalizedRight = normalizeSchoolClaim(right);
+  return Boolean(normalizedLeft && normalizedRight && normalizedLeft === normalizedRight);
 }
 
 export function clearanceCoachAllowed(
@@ -317,9 +333,13 @@ export function clearanceCoachAllowed(
   schoolId: string | null,
 ): boolean {
   if (!schoolId || !coachId) return false;
-  const schoolCoaches = coaches.filter((coach) => coach.schoolId === schoolId);
-  if (schoolCoaches.length === 0) return true;
-  return schoolCoaches.some((coach) => coach.coachId === coachId);
+  return coaches.some((coach) => coach.coachId === coachId && schoolClaimsMatch(coach.schoolId, schoolId));
+}
+
+const RELEASABLE_ESCROW_STATUSES = new Set(["FUNDED"]);
+
+export function escrowStatusReleasable(escrowStatus: string): boolean {
+  return RELEASABLE_ESCROW_STATUSES.has(escrowStatus);
 }
 
 export function athleteMessageCoachAllowed(
@@ -336,7 +356,7 @@ export function releaseMilestoneAllowed(
   escrowStatus: string,
   heldCents: number,
 ): boolean {
-  if (escrowStatus === "RELEASED" || heldCents <= 0) return false;
+  if (!escrowStatusReleasable(escrowStatus) || heldCents <= 0) return false;
   return milestoneId === `${campaignId}-pending`;
 }
 
@@ -346,7 +366,7 @@ export function athleteCoachBound(
   schoolId: string | null,
 ): boolean {
   if (!schoolId || !coachId) return false;
-  return coaches.some((coach) => coach.coachId === coachId && coach.schoolId === schoolId);
+  return coaches.some((coach) => coach.coachId === coachId && schoolClaimsMatch(coach.schoolId, schoolId));
 }
 
 export function escrowOfficerId(jwtUserId: string | null, bodyOfficerId: unknown): string | null {
@@ -362,7 +382,7 @@ export function auditRowsForSchool<T extends { schoolId?: string; school_id?: st
   schoolId: string | null,
 ): T[] {
   if (!schoolId) return [];
-  return rows.filter((row) => row.schoolId === schoolId || row.school_id === schoolId);
+  return rows.filter((row) => schoolClaimsMatch(row.schoolId, schoolId) || schoolClaimsMatch(row.school_id, schoolId));
 }
 
 export interface TelemetryRecipient {
@@ -381,7 +401,7 @@ export function telemetryRecipientAllowed(
   if (!role || !recipient.userId || recipient.subscribedAthleteId !== athleteId) return false;
   if (role === "ATHLETE_RECRUIT") return recipient.userId === athleteId;
   if (!recipient.schoolId || !athleteSchoolId) return false;
-  return recipient.schoolId === athleteSchoolId;
+  return schoolClaimsMatch(recipient.schoolId, athleteSchoolId);
 }
 
 export function campaignsForSchool<T>(
@@ -391,7 +411,7 @@ export function campaignsForSchool<T>(
   if (!schoolId) return [];
   return campaigns.filter((campaign) => {
     const row = campaign as { schoolId?: string };
-    return row.schoolId === schoolId;
+    return schoolClaimsMatch(row.schoolId, schoolId);
   });
 }
 
@@ -421,7 +441,7 @@ export function authorizeBioscanUpgrade(input: BioscanUpgradeInput): { ok: boole
   if (role !== "HEAD_COACH_GM" && role !== "POSITION_COACH" && role !== "COMPLIANCE_OFFICER") {
     return { ok: false, status: 403 };
   }
-  if (!input.schoolId || !input.athleteSchoolId || input.schoolId !== input.athleteSchoolId) {
+  if (!schoolClaimsMatch(input.schoolId, input.athleteSchoolId)) {
     return { ok: false, status: 403 };
   }
   return { ok: true, status: 101 };
@@ -433,7 +453,7 @@ export function bioscanUpgradeLogPath(rawUrl: string): string {
 
 export function campaignReleaseAllowed(campaignSchoolId: string | undefined, jwtSchoolId: string | null): boolean {
   if (!jwtSchoolId || !campaignSchoolId) return false;
-  return campaignSchoolId === jwtSchoolId;
+  return schoolClaimsMatch(campaignSchoolId, jwtSchoolId);
 }
 
 export function evaluateApiAuthorization(req: Request): AuthzDecision {
@@ -466,7 +486,7 @@ export function evaluateApiAuthorization(req: Request): AuthzDecision {
       return deny(403, "TENANT_REQUIRED", "A server-set school_id claim is required.");
     }
     const claimedSchools = schoolClaims(req);
-    if (claimedSchools.some((school) => school !== principal.schoolId)) {
+    if (claimedSchools.some((school) => !schoolClaimsMatch(school, principal.schoolId))) {
       return deny(403, "TENANT_MISMATCH", "school_id does not match the caller tenant.");
     }
   }
@@ -500,9 +520,12 @@ export function evaluateApiAuthorization(req: Request): AuthzDecision {
     }
   }
 
-  if (path === "/api/v1/compliance/messaging-clearance" && principal.role !== "COMPLIANCE_OFFICER") {
-    const coachId = textField(bodyRecord(req).coachId);
-    if (coachId && coachId !== principal.userId) {
+  if (path === "/api/v1/compliance/messaging-clearance") {
+    const coachId = textField(bodyRecord(req).coachId) || textField(bodyRecord(req).coach_id);
+    if (!coachId) {
+      return deny(403, "COACH_UNBOUND", "Clearance requires a coach id bound to the caller school.");
+    }
+    if (principal.role !== "COMPLIANCE_OFFICER" && coachId !== principal.userId) {
       return deny(403, "SENDER_MISMATCH", "coachId must match the authenticated coach.");
     }
   }

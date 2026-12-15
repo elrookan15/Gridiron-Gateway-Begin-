@@ -54,6 +54,7 @@ import {
   requireApiAuthorization,
   telemetryRecipientAllowed,
   telemetryReadAllowed,
+  schoolClaimsMatch,
   consentWriteAllowed,
   csvImportDecision,
   directorySnapshotForTenant,
@@ -78,8 +79,13 @@ import {
   listLaserCombineEntries,
 } from "./src/lib/telemetryPersist";
 import {
+  fetchAthleteSchoolBinding,
+  persistAthleteSchoolBinding,
+} from "./src/lib/athleteSchoolPersist";
+import {
   listEscrowCampaigns,
   persistEscrowCampaign,
+  claimEscrowRelease,
   type EscrowCampaignRecord,
 } from "./src/lib/escrowPersist";
 import { isServiceRoleConfigured } from "./src/lib/supabaseAdmin";
@@ -155,6 +161,26 @@ interface RolePermissions {
 
 const BIOSCAN_TELEMETRY_DB: Record<string, BioscanTelemetry> = {};
 const ATHLETE_SCHOOL_DB = new Map<string, string>();
+const ESCROW_RELEASE_IN_FLIGHT = new Set<string>();
+
+async function athleteSchoolIdFor(athleteId: string): Promise<string | null> {
+  const cached = ATHLETE_SCHOOL_DB.get(athleteId);
+  if (cached) return cached;
+  const persisted = await fetchAthleteSchoolBinding(athleteId);
+  if (persisted) {
+    ATHLETE_SCHOOL_DB.set(athleteId, persisted);
+    return persisted;
+  }
+  const attestations = await listParentConsentAttestations();
+  const fromConsent = attestations.find((record) => record.athleteId === athleteId)?.schoolId ?? null;
+  if (fromConsent) ATHLETE_SCHOOL_DB.set(athleteId, fromConsent);
+  return fromConsent;
+}
+
+async function rememberAthleteSchool(athleteId: string, schoolId: string): Promise<void> {
+  ATHLETE_SCHOOL_DB.set(athleteId, schoolId);
+  await persistAthleteSchoolBinding(athleteId, schoolId);
+}
 
 interface BioscanSocketClient {
   ws: WebSocket;
@@ -165,6 +191,7 @@ interface BioscanSocketClient {
 }
 
 const ACTIVE_WS_CLIENTS = new Map<WebSocket, BioscanSocketClient>();
+let PENDING_WS_UPGRADES = 0;
 const bioscanSocketLimit = createSocketRateLimiter({ windowMs: 60_000, max: 30 });
 
 /** In-memory program/coach directory mirror; Postgres is product SOT when service role is set. */
@@ -359,7 +386,7 @@ const getGeminiClient = () => {
   });
 };
 
-const broadcastTelemetryUpdate = (athleteId: string, speedMph: number, load: number) => {
+const broadcastTelemetryUpdate = (athleteId: string, speedMph: number, load: number, athleteSchoolId: string | null) => {
   const payload = JSON.stringify({
     event: "TELEMETRY_UPDATE",
     data: {
@@ -367,9 +394,9 @@ const broadcastTelemetryUpdate = (athleteId: string, speedMph: number, load: num
       currentSpeedMph: speedMph,
       cumulativeLoad: load,
       isFatigued: load > 500,
+      source: "stored",
     },
   });
-  const athleteSchoolId = ATHLETE_SCHOOL_DB.get(athleteId) ?? null;
 
   for (const client of ACTIVE_WS_CLIENTS.values()) {
     if (client.ws.readyState !== WebSocket.OPEN) continue;
@@ -544,11 +571,18 @@ app.post("/api/v1/admin/import-schools-csv", adminRateLimit, requireGatewayRoles
     }
 
     const caller = req as import("./src/serverSecurity").AuthenticatedApiRequest;
+    const tenantSchoolId = caller.gatewaySchoolId ?? null;
+    const programs = caller.gatewayOps === true || !tenantSchoolId
+      ? result.programs
+      : result.programs.map((program) => ({ ...program, id: tenantSchoolId }));
+    const coaches = caller.gatewayOps === true || !tenantSchoolId
+      ? result.coaches
+      : result.coaches.map((coach) => ({ ...coach, schoolId: tenantSchoolId }));
     const csvDecision = csvImportDecision(
-      result.programs,
-      result.coaches,
+      programs,
+      coaches,
       PROGRAM_DIRECTORY_DB,
-      caller.gatewaySchoolId ?? null,
+      tenantSchoolId,
       caller.gatewayOps === true,
     );
     if (!csvDecision.ok) {
@@ -558,8 +592,8 @@ app.post("/api/v1/admin/import-schools-csv", adminRateLimit, requireGatewayRoles
       });
     }
 
-    const schoolsPostgres = await upsertPrograms(result.programs);
-    const coachesPostgres = await upsertCoaches(result.coaches);
+    const schoolsPostgres = await upsertPrograms(programs);
+    const coachesPostgres = await upsertCoaches(coaches);
 
     return res.status(200).json({
       status: "CSV_IMPORT_COMPLETE",
@@ -664,7 +698,7 @@ app.post("/api/messages/send", mutateRateLimit, async (req, res) => {
   const caller = req as import("./src/serverSecurity").AuthenticatedApiRequest;
   const callerRole = parseGatewayStaffRole(caller.gatewayRole);
   if (callerRole === "ATHLETE_RECRUIT") {
-    const athleteSchool = ATHLETE_SCHOOL_DB.get(recruit_id) ?? caller.gatewaySchoolId ?? null;
+    const athleteSchool = (await athleteSchoolIdFor(recruit_id)) ?? caller.gatewaySchoolId ?? null;
     if (!athleteMessageCoachAllowed(COLLEGE_COACHES_DB, coach_id, athleteSchool)) {
       return res.status(403).json({
         error: "COACH_UNBOUND",
@@ -835,6 +869,8 @@ interface LaserCombineRecord {
   broadJumpInches: number;
   badge: "⚡ Laser Verified";
   timestamp: string;
+  athleteId?: string;
+  schoolId?: string;
 }
 
 interface ParentConsentDbRecord {
@@ -878,14 +914,19 @@ async function ingestLaserReading(req: express.Request, res: express.Response) {
 
     const laserCaller = req as import("./src/serverSecurity").AuthenticatedApiRequest;
     const laserAthleteId = typeof req.body?.athleteId === "string" ? req.body.athleteId.trim() : "";
+    const athleteSchool = laserAthleteId ? await athleteSchoolIdFor(laserAthleteId) : null;
     if (laserCaller.gatewayUserId) {
-      const athleteSchool = laserAthleteId ? ATHLETE_SCHOOL_DB.get(laserAthleteId) ?? null : null;
       if (!telemetryReadAllowed(laserCaller.gatewayRole ?? null, laserCaller.gatewayUserId, laserCaller.gatewaySchoolId ?? null, laserAthleteId, athleteSchool)) {
         return res.status(403).json({
           error: "LASER_ATHLETE_UNBOUND",
           message: "Laser readings require an athlete id bound to the caller school.",
         });
       }
+    } else if (!laserAthleteId || !athleteSchool) {
+      return res.status(403).json({
+        error: "LASER_ATHLETE_UNBOUND",
+        message: "Laser readings require an athlete id bound to a school.",
+      });
     }
 
     const forty = Number(laserFortyTime);
@@ -899,6 +940,8 @@ async function ingestLaserReading(req: express.Request, res: express.Response) {
     const record: LaserCombineRecord = {
       id: `las_${Date.now()}`,
       athleteName: athleteName.trim(),
+      athleteId: laserAthleteId,
+      schoolId: athleteSchool ?? laserCaller.gatewaySchoolId ?? undefined,
       combineEventName:
         typeof combineEventName === "string" && combineEventName.trim()
           ? combineEventName.trim()
@@ -950,15 +993,15 @@ app.post(
   },
 );
 
-app.get("/api/v1/combines/laser-entries", async (_req, res) => {
+app.get("/api/v1/combines/laser-entries", async (req, res) => {
+  const caller = req as import("./src/serverSecurity").AuthenticatedApiRequest;
   const fromPg = await listLaserCombineEntries(200);
-  const merged =
-    fromPg.length > 0
-      ? fromPg
-      : LASER_COMBINE_DB;
+  const sourceRows = fromPg.length > 0 ? fromPg : LASER_COMBINE_DB;
+  const callerSchool = caller.gatewaySchoolId ?? null;
+  const entries = sourceRows.filter((entry) => schoolClaimsMatch(entry.schoolId, callerSchool));
   res.json({
-    total: merged.length,
-    entries: merged,
+    total: entries.length,
+    entries,
     source: fromPg.length > 0 ? "postgres" : "memory",
   });
 });
@@ -1026,7 +1069,7 @@ app.post("/api/v1/compliance/parent-consent", mutateRateLimit, async (req, res) 
       });
     }
     const boundAthleteId = athleteRequest && caller.gatewayUserId ? caller.gatewayUserId : athleteId;
-    const athleteSchool = ATHLETE_SCHOOL_DB.get(boundAthleteId) ?? (athleteRequest ? caller.gatewaySchoolId ?? null : null);
+    const athleteSchool = (await athleteSchoolIdFor(boundAthleteId)) ?? (athleteRequest ? caller.gatewaySchoolId ?? null : null);
     if (!consentWriteAllowed(callerRole, boundAthleteId, caller.gatewayUserId ?? null, caller.gatewaySchoolId ?? null, athleteSchool)) {
       return res.status(403).json({
         error: "CONSENT_TENANT_MISMATCH",
@@ -1049,8 +1092,8 @@ app.post("/api/v1/compliance/parent-consent", mutateRateLimit, async (req, res) 
       schoolId: caller.gatewaySchoolId ?? undefined,
       timestamp: new Date().toISOString(),
     };
-    if (athleteRequest && caller.gatewaySchoolId) {
-      ATHLETE_SCHOOL_DB.set(record.athleteId, caller.gatewaySchoolId);
+    if (caller.gatewaySchoolId) {
+      await rememberAthleteSchool(record.athleteId, caller.gatewaySchoolId);
     }
 
     const postgres = await persistParentConsentAttestation({
@@ -1303,7 +1346,7 @@ app.post(
     BIOSCAN_TELEMETRY_DB[athlete_external_id] = normalizedTelemetry;
     const postgres = await persistBioscanTelemetry(normalizedTelemetry);
 
-    broadcastTelemetryUpdate(athlete_external_id, maxVelocity || 22.8, load || 512.0);
+    broadcastTelemetryUpdate(athlete_external_id, maxVelocity, load, await athleteSchoolIdFor(athlete_external_id));
 
     console.log(
       `[BioScan Ingress] Telemetry accepted & WS broadcast for athlete ${athlete_external_id} (${maxVelocity} MPH)`
@@ -1327,7 +1370,7 @@ app.get("/api/v1/bioscan/telemetry/:athleteId", async (req, res) => {
   }
 
   const caller = req as import("./src/serverSecurity").AuthenticatedApiRequest;
-  const athleteSchoolId = ATHLETE_SCHOOL_DB.get(athleteId) ?? null;
+  const athleteSchoolId = await athleteSchoolIdFor(athleteId);
   if (!telemetryReadAllowed(caller.gatewayRole ?? null, caller.gatewayUserId ?? null, caller.gatewaySchoolId ?? null, athleteId, athleteSchoolId)) {
     return res.status(403).json({
       error: "TELEMETRY_TENANT_MISMATCH",
@@ -1523,11 +1566,43 @@ app.post("/api/v1/rallysafe/campaigns/:campaignId/release", mutateRateLimit, asy
     });
   }
 
+  if (ESCROW_RELEASE_IN_FLIGHT.has(campaign.campaignId)) {
+    return res.status(409).json({
+      error: "ESCROW_RELEASE_IN_FLIGHT",
+      message: "Another release for this campaign is already in progress.",
+      campaignId,
+    });
+  }
+  ESCROW_RELEASE_IN_FLIGHT.add(campaign.campaignId);
+  try {
   const stripeTransferId = `tr_mock_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
-  campaign.disbursedCents = (campaign.disbursedCents ?? 0) + held;
+  const nextDisbursed = (campaign.disbursedCents ?? 0) + held;
+  const postgres = isServiceRoleConfigured()
+    ? await claimEscrowRelease({
+        ...(campaign as EscrowCampaignRecord),
+        disbursedCents: nextDisbursed,
+        heldCents: 0,
+        escrowStatus: "RELEASED",
+      })
+    : { ok: process.env.NODE_ENV !== "production", upserted: 0, error: "SUPABASE_SERVICE_ROLE_KEY unset — escrow release was not persisted." };
+  if (!postgres.ok) {
+    return res.status(postgres.error === "ESCROW_RELEASE_CONFLICT" ? 409 : 503).json({
+      error: postgres.error === "ESCROW_RELEASE_CONFLICT" ? "ESCROW_RELEASE_CONFLICT" : "ESCROW_NOT_PERSISTED",
+      message: "Escrow release was not persisted. The campaign stays unreleased.",
+      campaignId,
+      postgresConfigured: isServiceRoleConfigured(),
+      postgres,
+    });
+  }
+  campaign.disbursedCents = nextDisbursed;
   campaign.heldCents = 0;
   campaign.escrowStatus = "RELEASED";
-  const postgres = await persistEscrowCampaign(campaign as EscrowCampaignRecord);
+  const memoryCampaign = ESCROW_CAMPAIGNS_DB.find((row) => row.campaignId === campaign.campaignId || row.id === campaign.campaignId);
+  if (memoryCampaign && memoryCampaign !== campaign) {
+    memoryCampaign.disbursedCents = nextDisbursed;
+    memoryCampaign.heldCents = 0;
+    memoryCampaign.escrowStatus = "RELEASED";
+  }
 
   const auditEntry = {
     event: "ESCROW_MILESTONE_RELEASE",
@@ -1555,6 +1630,9 @@ app.post("/api/v1/rallysafe/campaigns/:campaignId/release", mutateRateLimit, asy
     postgres,
     auditEntry,
   });
+  } finally {
+    ESCROW_RELEASE_IN_FLIGHT.delete(campaign.campaignId);
+  }
 });
 
 app.post("/api/v1/rallysafe/webhooks/stripe", verifyStripeWebhook, async (req, res) => {
@@ -1728,11 +1806,13 @@ async function startServer() {
   server.on("upgrade", (request, socket, head) => {
     void (async () => {
       const url = request.url || "";
-      if (ACTIVE_WS_CLIENTS.size >= 200) {
+      if (ACTIVE_WS_CLIENTS.size + PENDING_WS_UPGRADES >= 200) {
         socket.write("HTTP/1.1 503 Service Unavailable\r\n\r\n");
         socket.destroy();
         return;
       }
+      PENDING_WS_UPGRADES += 1;
+      try {
       if (!url.startsWith("/api/v1/bioscan/stream")) {
         socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
         socket.destroy();
@@ -1762,7 +1842,7 @@ async function startServer() {
         role: verified.ok ? verified.gatewayRole : null,
         userId: verified.ok ? verified.userId : null,
         schoolId: verified.ok ? verified.schoolId : null,
-        athleteSchoolId: ATHLETE_SCHOOL_DB.get(athleteId) ?? null,
+        athleteSchoolId: await athleteSchoolIdFor(athleteId),
         verified: verified.ok === true,
       });
       if (!decision.ok) {
@@ -1776,6 +1856,9 @@ async function startServer() {
       wss.handleUpgrade(request, socket, head, (ws) => {
         wss.emit("connection", ws, request);
       });
+      } finally {
+        PENDING_WS_UPGRADES = Math.max(0, PENDING_WS_UPGRADES - 1);
+      }
     })().catch(() => {
       socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
       socket.destroy();
@@ -1801,7 +1884,7 @@ async function startServer() {
       }
       const subscribedAthleteId = requestUrl.pathname.split("/").filter(Boolean).at(-1) ?? "";
       if (role === "ATHLETE_RECRUIT" && verified.schoolId) {
-        ATHLETE_SCHOOL_DB.set(verified.userId, verified.schoolId);
+        void rememberAthleteSchool(verified.userId, verified.schoolId);
       }
       ACTIVE_WS_CLIENTS.set(ws, {
         ws,
@@ -1812,7 +1895,7 @@ async function startServer() {
       });
       console.log(`[BioScan WebSocket] Client connected on ${bioscanUpgradeLogPath(request.url || "")}`);
 
-      const athleteSchoolId = ATHLETE_SCHOOL_DB.get(subscribedAthleteId) ?? null;
+      const athleteSchoolId = await athleteSchoolIdFor(subscribedAthleteId);
       if (
         telemetryRecipientAllowed(
           {
