@@ -36,8 +36,7 @@ DECLARE
   col text;
 BEGIN
   IF to_regclass('public.athlete_profiles') IS NULL THEN
-    RAISE NOTICE 'athlete_profiles missing; skipping column split';
-    RETURN;
+    RAISE EXCEPTION 'athlete_profiles missing; refusing to skip column split';
   END IF;
 
   EXECUTE 'ALTER TABLE public.athlete_profiles ENABLE ROW LEVEL SECURITY';
@@ -63,7 +62,7 @@ BEGIN
     AND column_name = ANY (scouting_columns);
 
   IF array_length(present, 1) IS NULL THEN
-    RAISE NOTICE 'athlete_profiles has no known scouting columns; leaving select revoked';
+    RAISE EXCEPTION 'athlete_profiles has no known scouting columns';
   ELSE
     SELECT string_agg(format('%I', column_name), ', ')
       INTO grant_list
@@ -87,7 +86,7 @@ END $$;
 DO $$
 BEGIN
   IF to_regclass('public.athlete_profiles') IS NULL THEN
-    RETURN;
+    RAISE EXCEPTION 'athlete_profiles missing; refusing to skip academic function';
   END IF;
   IF (
     SELECT count(*) FROM information_schema.columns
@@ -102,8 +101,7 @@ BEGIN
         'act_score'
       )
   ) <> 6 THEN
-    RAISE NOTICE 'athlete_profiles academic columns missing; skipping owner academic function';
-    RETURN;
+    RAISE EXCEPTION 'athlete_profiles academic columns missing; refusing to skip owner academic function';
   END IF;
 
   EXECUTE $fn$
@@ -139,7 +137,7 @@ END $$;
 DO $$
 BEGIN
   IF to_regclass('public.athlete_profiles') IS NULL THEN
-    RETURN;
+    RAISE EXCEPTION 'athlete_profiles missing; refusing to skip COPPA update guard';
   END IF;
   IF NOT EXISTS (
     SELECT 1
@@ -148,8 +146,7 @@ BEGIN
       AND table_name = 'athlete_profiles'
       AND column_name = 'contact_authorized'
   ) THEN
-    RAISE NOTICE 'contact_authorized missing; skipping COPPA update guard';
-    RETURN;
+    RAISE EXCEPTION 'contact_authorized missing; refusing to skip COPPA update guard';
   END IF;
 
   EXECUTE 'REVOKE UPDATE (contact_authorized) ON TABLE public.athlete_profiles FROM PUBLIC, anon, authenticated';
@@ -158,6 +155,7 @@ BEGIN
     CREATE OR REPLACE FUNCTION public.fn_guard_contact_authorized()
     RETURNS TRIGGER
     LANGUAGE plpgsql
+    SET search_path = public, pg_temp
     AS $body$
     BEGIN
       IF NEW.contact_authorized IS DISTINCT FROM OLD.contact_authorized
@@ -203,8 +201,7 @@ DECLARE
   col text;
 BEGIN
   IF to_regclass('public.program_directory') IS NULL THEN
-    RAISE NOTICE 'program_directory missing; skipping RLS';
-    RETURN;
+    RAISE EXCEPTION 'program_directory missing; refusing to skip RLS';
   END IF;
 
   EXECUTE 'ALTER TABLE public.program_directory ENABLE ROW LEVEL SECURITY';
@@ -268,8 +265,7 @@ DECLARE
   col text;
 BEGIN
   IF to_regclass('public.coaching_staff') IS NULL THEN
-    RAISE NOTICE 'coaching_staff missing; skipping RLS';
-    RETURN;
+    RAISE EXCEPTION 'coaching_staff missing; refusing to skip RLS';
   END IF;
 
   EXECUTE 'ALTER TABLE public.coaching_staff ENABLE ROW LEVEL SECURITY';
@@ -330,8 +326,7 @@ DECLARE
   col text;
 BEGIN
   IF to_regclass('public.college_coaches') IS NULL THEN
-    RAISE NOTICE 'college_coaches missing; skipping contact column split';
-    RETURN;
+    RAISE EXCEPTION 'college_coaches missing; refusing to skip contact column split';
   END IF;
 
   EXECUTE 'ALTER TABLE public.college_coaches ENABLE ROW LEVEL SECURITY';
@@ -365,14 +360,137 @@ BEGIN
       grant_list
     );
   END IF;
+
+  EXECUTE 'REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE public.college_coaches FROM PUBLIC, anon, authenticated';
+  EXECUTE 'DROP POLICY IF EXISTS college_coaches_public_read ON public.college_coaches';
+  EXECUTE $pol$
+    CREATE POLICY college_coaches_public_read
+      ON public.college_coaches
+      FOR SELECT
+      TO anon, authenticated
+      USING (true)
+  $pol$;
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_policies
+    WHERE schemaname = 'public'
+      AND tablename = 'college_coaches'
+      AND policyname = 'college_coaches_public_read'
+  ) THEN
+    RAISE EXCEPTION 'college_coaches_public_read policy was not created';
+  END IF;
+END $$;
+
+DO $$
+BEGIN
+  EXECUTE 'REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE public.athlete_profiles FROM PUBLIC, anon, authenticated';
+  EXECUTE 'REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE public.program_directory FROM PUBLIC, anon, authenticated';
+  EXECUTE 'REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE public.coaching_staff FROM PUBLIC, anon, authenticated';
+
+  EXECUTE $fn$
+    CREATE OR REPLACE FUNCTION public.fn_guard_contact_authorized_insert()
+    RETURNS TRIGGER
+    LANGUAGE plpgsql
+    SET search_path = public, pg_temp
+    AS $body$
+    BEGIN
+      IF NEW.contact_authorized IS TRUE THEN
+        RAISE EXCEPTION 'contact_authorized cannot be set on insert'
+          USING ERRCODE = '42501';
+      END IF;
+      RETURN NEW;
+    END;
+    $body$
+  $fn$;
+  EXECUTE 'REVOKE ALL ON FUNCTION public.fn_guard_contact_authorized() FROM PUBLIC, anon, authenticated';
+  EXECUTE 'REVOKE ALL ON FUNCTION public.fn_guard_contact_authorized_insert() FROM PUBLIC, anon, authenticated';
+  EXECUTE 'DROP TRIGGER IF EXISTS trg_guard_contact_authorized_insert ON public.athlete_profiles';
+  EXECUTE $trg$
+    CREATE TRIGGER trg_guard_contact_authorized_insert
+      BEFORE INSERT ON public.athlete_profiles
+      FOR EACH ROW
+      EXECUTE FUNCTION public.fn_guard_contact_authorized_insert()
+  $trg$;
+END $$;
+
+DO $$
+DECLARE
+  public_columns text[] := ARRAY[
+    'id',
+    'role',
+    'guardian_id',
+    'first_name',
+    'last_name',
+    'created_at',
+    'updated_at'
+  ];
+  present text[];
+  grant_list text;
+  col text;
+BEGIN
+  IF to_regclass('public.users') IS NULL THEN
+    RAISE EXCEPTION 'users missing; refusing to skip PII and role lock';
+  END IF;
+
+  EXECUTE 'ALTER TABLE public.users ENABLE ROW LEVEL SECURITY';
+  EXECUTE 'REVOKE ALL ON TABLE public.users FROM PUBLIC, anon, authenticated';
+
+  FOR col IN
+    SELECT column_name
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'users'
+  LOOP
+    EXECUTE format('REVOKE SELECT (%I) ON TABLE public.users FROM PUBLIC, anon, authenticated', col);
+    EXECUTE format('REVOKE UPDATE (%I) ON TABLE public.users FROM PUBLIC, anon, authenticated', col);
+  END LOOP;
+
+  SELECT coalesce(array_agg(column_name ORDER BY column_name), ARRAY[]::text[])
+    INTO present
+  FROM information_schema.columns
+  WHERE table_schema = 'public'
+    AND table_name = 'users'
+    AND column_name = ANY (public_columns);
+
+  IF array_length(present, 1) IS NULL THEN
+    RAISE EXCEPTION 'users has no public name columns';
+  END IF;
+
+  SELECT string_agg(format('%I', column_name), ', ')
+    INTO grant_list
+  FROM unnest(present) AS column_name;
+  EXECUTE format('GRANT SELECT (%s) ON TABLE public.users TO authenticated', grant_list);
+  EXECUTE 'GRANT UPDATE (first_name, last_name, phone) ON TABLE public.users TO authenticated';
+
+  EXECUTE 'DROP POLICY IF EXISTS "Users can view public user profiles" ON public.users';
+  EXECUTE 'DROP POLICY IF EXISTS users_select_authenticated ON public.users';
+  EXECUTE $pol$
+    CREATE POLICY users_select_authenticated
+      ON public.users
+      FOR SELECT
+      TO authenticated
+      USING (true)
+  $pol$;
+
+  EXECUTE $fn$
+    CREATE OR REPLACE FUNCTION public.users_own_contact()
+    RETURNS TABLE (email text, phone text, date_of_birth date)
+    LANGUAGE sql
+    SECURITY DEFINER
+    SET search_path = public, pg_temp
+    AS $body$
+      SELECT u.email, u.phone, u.date_of_birth
+      FROM public.users u
+      WHERE u.id = auth.uid()
+    $body$
+  $fn$;
+  EXECUTE 'REVOKE ALL ON FUNCTION public.users_own_contact() FROM PUBLIC, anon';
+  EXECUTE 'GRANT EXECUTE ON FUNCTION public.users_own_contact() TO authenticated';
 END $$;
 
 -- Rollback notes (operator, after merge; do not apply this migration live from the PR):
--- 1. DROP TRIGGER IF EXISTS trg_guard_contact_authorized ON public.athlete_profiles;
--- 2. DROP FUNCTION IF EXISTS public.fn_guard_contact_authorized();
--- 3. Re-apply the prior directory policies from 20260909140000_directory_public_read_rls.sql.
--- 4. Column grants removed here are not reconstructed automatically. Restore anon SELECT
---    only from the grants that existed before this migration, and only if the operator
---    accepts public coach email and phone again.
--- 5. DROP FUNCTION IF EXISTS public.athlete_private_academics();
+-- Run supabase/rollbacks/20261215010000_athlete_column_split_and_ingest_rls.rollback.sql
+-- only after an operator decides to reverse a completed apply. That file drops the new
+-- triggers and functions and restores the prior users and directory read policies.
+-- Column grants removed here are not reconstructed automatically.
 -- This file does not drop relations and does not delete rows.

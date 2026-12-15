@@ -158,3 +158,17 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Recurrence Count: 1
 - Status: Active
 - Audit: 2026-12-15, Jonathan approved fix-first slice, RLS hardening migration not applied to live.
+
+## [2026-12-15] RLS migration skipped controls and left write grants
+
+- Category: supabase-rls
+- Persona: security
+- File(s): `supabase/migrations/20261215010000_athlete_column_split_and_ingest_rls.sql`, `supabase/rollbacks/20261215010000_athlete_column_split_and_ingest_rls.rollback.sql`, `src/rlsPolicyTestSuite.ts`
+- Root Cause: Missing tables returned with NOTICE. college_coaches had no in-migration policy assert. INSERT, UPDATE, DELETE, and TRUNCATE stayed granted. An insert could set contact_authorized. Guard functions had no search_path revoke. users email, phone, date of birth, and role updates stayed exposed. Rollback was comments only. The suite ignored an extra GRANT SELECT of a private column.
+- Patch: Fail the migration if a required table or column is missing. Assert the college_coaches read policy. Revoke write and TRUNCATE. Reject contact_authorized on insert. Pin search_path and revoke function execute. Hide users PII behind users_own_contact and revoke role updates. Add an executable rollback file. Fail the suite if any GRANT SELECT list names a private column.
+- Red Test: Appending `GRANT SELECT (sat_score)` failed the revised suite. The previous suite only inspected allowlist arrays.
+- Green Test: `npx tsx src/rlsPolicyTestSuite.ts` passed after the mutation was removed. `npx tsc --noEmit` exited 0.
+- Regression Guard: `test:rls-policy`.
+- Residual Risk: Migration not applied. Trigger behavior on Postgres remains UNVERIFIED. Table owner can still disable triggers.
+- Recurrence Count: 1
+- Status: Active

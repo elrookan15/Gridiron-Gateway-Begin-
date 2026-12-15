@@ -63,6 +63,11 @@ if (!fs.existsSync(migrationPath)) {
 }
 
 const sql = fs.readFileSync(migrationPath, "utf8");
+const rollbackPath = path.join(
+  root,
+  "supabase/rollbacks/20261215010000_athlete_column_split_and_ingest_rls.rollback.sql",
+);
+const rollback = fs.existsSync(rollbackPath) ? fs.readFileSync(rollbackPath, "utf8") : "";
 const schoolsApi = fs.readFileSync(schoolsApiPath, "utf8");
 const scouting = quotedColumnsAfter(sql, "scouting_columns text[]");
 const programColumns = quotedColumnsAfter(grantBlock(sql, "program_directory"), "public_columns text[]");
@@ -117,7 +122,48 @@ check(
   "direct contact_authorized updates are rejected outside the consent trigger",
   sql.includes("fn_guard_contact_authorized") && sql.includes("pg_trigger_depth() < 2"),
 );
-check("rollback notes are present", sql.includes("Rollback notes") && sql.includes("DROP TRIGGER IF EXISTS trg_guard_contact_authorized"));
+check("rollback notes point at the executable rollback", sql.includes("Rollback notes") && sql.includes("20261215010000_athlete_column_split_and_ingest_rls.rollback.sql"));
+check(
+  "executable rollback drops the new guards and restores directory reads",
+  rollback.includes("DROP TRIGGER IF EXISTS trg_guard_contact_authorized") &&
+    rollback.includes("DROP FUNCTION IF EXISTS public.fn_guard_contact_authorized_insert") &&
+    rollback.includes('CREATE POLICY "Users can view public user profiles"') &&
+    rollback.includes('CREATE POLICY "college_coaches_public_read"') &&
+    !/\bDROP\s+TABLE\b/i.test(rollback),
+);
+check("migration does not silently skip a missing control", !sql.includes("skipping") && sql.includes("refusing to skip"));
+check(
+  "college_coaches public read policy is created and asserted",
+  sql.includes("CREATE POLICY college_coaches_public_read") && sql.includes("college_coaches_public_read policy was not created"),
+);
+check(
+  "write and truncate grants are revoked",
+  sql.includes("REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE public.college_coaches") &&
+    sql.includes("REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE public.athlete_profiles"),
+);
+check(
+  "insert cannot set contact_authorized",
+  sql.includes("fn_guard_contact_authorized_insert") && sql.includes("contact_authorized cannot be set on insert"),
+);
+check(
+  "guard functions pin search_path and revoke public execute",
+  sql.includes("SET search_path = public, pg_temp") &&
+    sql.includes("REVOKE ALL ON FUNCTION public.fn_guard_contact_authorized() FROM PUBLIC, anon, authenticated"),
+);
+check(
+  "users PII columns stay off the authenticated grant and role updates are revoked",
+  sql.includes("users_own_contact") &&
+    sql.includes("REVOKE UPDATE (%I) ON TABLE public.users FROM PUBLIC, anon, authenticated") &&
+    !quotedColumnsAfter(sql, "public_columns text[] := ARRAY[\n    'id',\n    'role'").includes("email"),
+);
+
+const grantedSelectLists = [...sql.matchAll(/GRANT SELECT \(([^)]+)\)/g)].map((match) => match[1] ?? "");
+const additiveLeaks = grantedSelectLists.flatMap((list) =>
+  [...ATHLETE_PRIVATE, "email", "phone", "office_phone", "date_of_birth"].filter((column) =>
+    new RegExp(`\\b${column}\\b`).test(list),
+  ),
+);
+check("no GRANT SELECT list includes a private column", additiveLeaks.length === 0, additiveLeaks.join(", "));
 
 const coachSelect = schoolsApi.match(/from\("college_coaches"\)[\s\S]*?\.select\(\s*"([^"]+)"/);
 const coachSelectList = coachSelect?.[1] ?? "";
