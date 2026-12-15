@@ -149,14 +149,16 @@ function runStripeWebhookSecretTestSuite(): void {
   process.env.STRIPE_WEBHOOK_SECRET = realSecret;
   {
     const payload = JSON.stringify({ id: "evt_mw", type: "transfer.created" });
-    const expected = crypto.createHmac("sha256", realSecret).update(payload).digest("hex");
+    const timestamp = Math.floor(Date.now() / 1000).toString();
+    const expected = crypto.createHmac("sha256", realSecret).update(`${timestamp}.${payload}`).digest("hex");
     const { res, getStatus } = mockRes();
     const gate = { next: false };
     const req = {
-      headers: { "stripe-signature": `t=1,v1=${expected}` },
+      headers: { "stripe-signature": `t=${timestamp},v1=${expected}` },
       body: JSON.parse(payload),
+      rawBody: Buffer.from(payload),
       stripeVerified: false as boolean,
-    } as unknown as Request & { stripeVerified?: boolean };
+    } as unknown as Request & { stripeVerified?: boolean; rawBody?: Buffer };
     verifyStripeWebhook(req, res, (() => {
       gate.next = true;
     }) as NextFunction);

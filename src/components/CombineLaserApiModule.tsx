@@ -1,6 +1,7 @@
 import React, { useCallback, useState } from "react";
 import { VerifiedLaserCombineEntry } from "../types";
 import { Zap, ShieldCheck, RefreshCw } from "lucide-react";
+import { spaApiAuthHeaders } from "../lib/spaApiAuth";
 
 const SEED_ENTRIES: VerifiedLaserCombineEntry[] = [
   {
@@ -45,9 +46,9 @@ export const CombineLaserApiModule: React.FC = () => {
     setIsSyncing(true);
     setError(null);
     try {
-      const response = await fetch("/api/v1/combines/webhooks/laser", {
+      const response = await fetch("/api/v1/combines/laser-readings", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: await spaApiAuthHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           athleteName: "Tariq Lawson",
           athleteId: "rec_tariq_lawson",
@@ -63,6 +64,7 @@ export const CombineLaserApiModule: React.FC = () => {
         error?: string;
         message?: string;
         id?: string;
+        badge?: string;
         athleteName?: string;
         combineEventName?: string;
         laserFortyTime?: number;
@@ -86,7 +88,7 @@ export const CombineLaserApiModule: React.FC = () => {
         laser3ConeDrill: Number(data.laserThreeConeTime ?? 6.79),
         verticalJumpInches: Number(data.verticalJumpInches ?? 37),
         broadJumpInches: Number(data.broadJumpInches ?? 126),
-        verifiedBy: "⚡ Laser Verified Hardware Ingress",
+        verifiedBy: typeof data.badge === "string" && data.badge.trim() ? data.badge : "Badge not returned",
       };
       setEntries((prev) => [ingested, ...prev]);
     } catch (err) {
@@ -102,13 +104,13 @@ export const CombineLaserApiModule: React.FC = () => {
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-6">
           <div>
             <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-cyan-500/10 border border-cyan-500/30 text-cyan-300 text-xs font-bold uppercase tracking-wider mb-2">
-              <Zap className="w-3.5 h-3.5 text-cyan-400" /> POST /api/v1/combines/webhooks/laser
+              <Zap className="w-3.5 h-3.5 text-cyan-400" /> POST /api/v1/combines/laser-readings
             </div>
             <h1 className="text-2xl sm:text-4xl font-black tracking-tight text-white">
               Verified Combine Laser API Hub
             </h1>
             <p className="text-xs text-slate-300 mt-1 max-w-2xl">
-              Ingests laser-gate timings and attaches a ⚡ Laser Verified badge — replacing self-reported 40s, shuttles,
+              Ingests laser-gate timings and shows the server badge — replacing self-reported 40s, shuttles,
               and 3-cones.
             </p>
           </div>
@@ -134,7 +136,7 @@ export const CombineLaserApiModule: React.FC = () => {
             <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-800">
               <div className="min-w-0">
                 <span className="px-2.5 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 text-[10px] font-black uppercase tracking-wider inline-flex items-center gap-1">
-                  <ShieldCheck className="w-3 h-3 text-cyan-400" /> ⚡ Laser Verified — {entry.verifiedBy}
+                  <ShieldCheck className="w-3 h-3 text-cyan-400" /> {entry.verifiedBy}
                 </span>
                 <h3 className="font-extrabold text-white text-lg mt-1 truncate">
                   {ATHLETE_DISPLAY_NAMES[entry.athleteId] ?? entry.athleteId}

@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { BioScanTelemetry } from "../types";
 import { Activity, Zap, ShieldCheck, Heart, RefreshCw, Smartphone, Radio } from "lucide-react";
+import { spaAccessToken } from "../lib/spaApiAuth";
 
 const MOCK_TELEMETRY: BioScanTelemetry[] = [
   {
@@ -33,41 +34,54 @@ export const BioScanTelemetryModule: React.FC = () => {
   const [wsConnected, setWsConnected] = useState(false);
 
   useEffect(() => {
-    // Establish WebSocket egress stream
+    // Establish WebSocket egress stream with the signed-in user JWT.
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     const wsUrl = `${protocol}//${window.location.host}/api/v1/bioscan/stream/bio-1`;
     let ws: WebSocket | null = null;
+    let cancelled = false;
 
-    try {
-      ws = new WebSocket(wsUrl);
-      ws.onopen = () => setWsConnected(true);
-      ws.onclose = () => setWsConnected(false);
-      ws.onmessage = (event) => {
-        try {
-          const payload = JSON.parse(event.data);
-          if (payload.event === "TELEMETRY_UPDATE" && payload.data) {
-            setTelemetryList((prev) =>
-              prev.map((item) =>
-                item.id === payload.data.athleteId || item.id === "bio-1"
-                  ? {
-                      ...item,
-                      inGameMaxSprintMph: payload.data.currentSpeedMph || item.inGameMaxSprintMph,
-                      playerLoadScore: payload.data.cumulativeLoad || item.playerLoadScore,
-                      lastSyncTimestamp: "Just now (Live WS Stream)",
-                    }
-                  : item
-              )
-            );
+    void spaAccessToken().then((access_token) => {
+      if (cancelled) return;
+      if (!access_token) {
+        setWsConnected(false);
+        return;
+      }
+      try {
+        ws = new WebSocket(wsUrl, [access_token]);
+        ws.onopen = () => setWsConnected(true);
+        ws.onclose = () => setWsConnected(false);
+        ws.onmessage = (event) => {
+          try {
+            const payload = JSON.parse(event.data) as {
+              event?: string;
+              data?: { athleteId?: string; currentSpeedMph?: number; cumulativeLoad?: number };
+            };
+            if (payload.event === "TELEMETRY_UPDATE" && payload.data) {
+              const update = payload.data;
+              setTelemetryList((prev) =>
+                prev.map((item) =>
+                  item.id === update.athleteId || item.id === "bio-1"
+                    ? {
+                        ...item,
+                        inGameMaxSprintMph: update.currentSpeedMph || item.inGameMaxSprintMph,
+                        playerLoadScore: update.cumulativeLoad || item.playerLoadScore,
+                        lastSyncTimestamp: "Just now (Live WS Stream)",
+                      }
+                    : item,
+                ),
+              );
+            }
+          } catch {
+            // Ignore malformed telemetry frames.
           }
-        } catch (e) {
-          // JSON parse fallback
-        }
-      };
-    } catch (err) {
-      // WS connection fallback
-    }
+        };
+      } catch {
+        setWsConnected(false);
+      }
+    });
 
     return () => {
+      cancelled = true;
       ws?.close();
     };
   }, []);
@@ -98,6 +112,9 @@ export const BioScanTelemetryModule: React.FC = () => {
             </h1>
             <p className="text-xs text-slate-300 mt-1 max-w-2xl">
               Syncs continuous in-game physical outputs, Catapult Vector GPS sprint velocities, acceleration rates, and physiological recovery scores.
+            </p>
+            <p className="text-xs font-bold uppercase tracking-wider text-orange-300 mt-1">
+              Fixture telemetry — not a live wearable reading
             </p>
           </div>
 

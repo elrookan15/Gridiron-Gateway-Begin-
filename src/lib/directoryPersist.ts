@@ -2,8 +2,10 @@
  * Server-only Postgres writer for production `schools` + `college_coaches`.
  * Never import from the Vite SPA — service role must stay off the bundle.
  */
-import type { CanonicalProgramRecord, DatabaseCoach, DatabaseSchool } from "../types";
+import type { CanonicalProgramRecord, DatabaseCoach, DatabaseSchool, DivisionTierEnum } from "../types";
 import { toDatabaseSchool } from "../types";
+import { isTrustedDirectoryLockSource } from "../apiAuthorization";
+import { tierToCollegeDivision } from "./directoryMappers";
 import {
   getServiceRoleClient,
   isServiceRoleConfigured,
@@ -71,6 +73,163 @@ export async function persistProgramsToPostgres(
     return { ok: false, upserted: 0, error: error.message };
   }
   return { ok: true, upserted: rows.length };
+}
+
+export async function listDirectoryCoaches(): Promise<{ ok: boolean; coaches: { coachId: string; schoolId: string }[]; error?: string }> {
+  const client = getServiceRoleClient();
+  if (!client) return { ok: false, coaches: [], error: "SUPABASE_SERVICE_ROLE_KEY unset — directory coaches were not read." };
+  const listed = await selectDirectoryRows("college_coaches", "coach_id, school_id", "school_id");
+  if (!listed.ok) return { ok: false, coaches: [], error: listed.error };
+  const data = listed.rows;
+  const coaches = data
+    .filter((row) => typeof row.coach_id === "string" && typeof row.school_id === "string")
+    .map((row) => ({ coachId: String(row.coach_id), schoolId: String(row.school_id) }));
+  return { ok: true, coaches };
+}
+
+export async function listTrustedDirectoryLocks(): Promise<{ ok: boolean; locks: { id: string; dataSource: string }[]; error?: string }> {
+  const client = getServiceRoleClient();
+  if (!client) return { ok: false, locks: [], error: "SUPABASE_SERVICE_ROLE_KEY unset — trusted locks were not read." };
+  const backfill = await backfillTrustedDirectoryLocks();
+  if (!backfill.ok) return { ok: false, locks: [], error: backfill.error };
+  const listedLocks = await selectDirectoryRows("directory_trusted_locks", "school_id, data_source", "school_id");
+  if (!listedLocks.ok) return { ok: false, locks: [], error: listedLocks.error };
+  const data = listedLocks.rows;
+  const locks = data
+    .filter((row) => typeof row.school_id === "string" && typeof row.data_source === "string")
+    .map((row) => ({ id: String(row.school_id), dataSource: String(row.data_source) }));
+  return { ok: true, locks };
+}
+
+async function backfillTrustedDirectoryLocks(): Promise<DirectoryPersistResult> {
+  const client = getServiceRoleClient();
+  if (!client) {
+    return { ok: false, upserted: 0, error: "SUPABASE_SERVICE_ROLE_KEY unset — trusted locks were not backfilled." };
+  }
+  const existing = await selectDirectoryRows("directory_trusted_locks", "school_id", "school_id");
+  if (!existing.ok) return { ok: false, upserted: 0, error: existing.error };
+  const locked = new Set(existing.rows.map((row) => String(row.school_id)));
+
+  const locks: { school_id: string; data_source: string; updated_at: string }[] = [];
+  const stamped = new Date().toISOString();
+  const programState = await relationState("program_directory");
+  if (programState === "unreadable") {
+    return { ok: false, upserted: 0, error: "program_directory was unreadable; trusted lock backfill refused." };
+  }
+  let trustedProgramRows = 0;
+  if (programState === "present") {
+    const programs = await selectDirectoryRows("program_directory", "id, data_source", "id");
+    if (!programs.ok) return { ok: false, upserted: 0, error: programs.error };
+    for (const row of programs.rows) {
+      const source = String(row.data_source ?? "");
+      if (!isTrustedDirectoryLockSource(source)) continue;
+      trustedProgramRows += 1;
+      const schoolId = String(row.id);
+      if (!locked.has(schoolId)) {
+        locks.push({ school_id: schoolId, data_source: source === "cfbd_api" ? "cfbd" : source, updated_at: stamped });
+      }
+    }
+  }
+  const schoolsState = await relationState("schools");
+  if (schoolsState === "unreadable") {
+    return { ok: false, upserted: 0, error: "schools was unreadable; trusted lock backfill refused." };
+  }
+  // Do not mint data_source=schools locks. A CSV upsert into schools would
+  // self-lock the tenant and reject every corrective re-import forever.
+  let schoolRows = 0;
+  if (schoolsState === "present" && (programState === "missing" || trustedProgramRows === 0)) {
+    const schools = await selectDirectoryRows("schools", "school_id", "school_id");
+    if (!schools.ok) return { ok: false, upserted: 0, error: schools.error };
+    schoolRows = schools.rows.length;
+  }
+  if (programState === "missing" && schoolsState === "missing" && locked.size === 0) {
+    return { ok: false, upserted: 0, error: "trusted directory source was missing; lock backfill refused." };
+  }
+  if (trustedProgramRows === 0 && schoolRows > 0 && locks.length === 0 && locked.size === 0) {
+    // Schools are populated but are not a hard CSV lock source. Fail closed only
+    // when no hard locks exist and program_directory also had no trusted rows.
+    return { ok: true, upserted: 0 };
+  }
+  if (programState !== "missing" && trustedProgramRows === 0 && schoolRows === 0 && locked.size === 0 && schoolsState === "present") {
+    const schools = await selectDirectoryRows("schools", "school_id", "school_id");
+    if (!schools.ok) return { ok: false, upserted: 0, error: schools.error };
+    if (schools.rows.length > 0) {
+      return { ok: true, upserted: 0 };
+    }
+  }
+  if (locks.length === 0) return { ok: true, upserted: 0 };
+  const { error } = await client.from("directory_trusted_locks").upsert(locks, { onConflict: "school_id" });
+  if (error) return { ok: false, upserted: 0, error: error.message };
+  return { ok: true, upserted: locks.length };
+}
+
+async function selectDirectoryRows(
+  table: string,
+  columns: string,
+  orderColumn: string,
+): Promise<{ ok: boolean; rows: Record<string, unknown>[]; error?: string }> {
+  const client = getServiceRoleClient();
+  if (!client) return { ok: false, rows: [], error: "SUPABASE_SERVICE_ROLE_KEY unset — directory rows were not read." };
+  const rows: Record<string, unknown>[] = [];
+  const pageSize = 500;
+  for (let from = 0; from < 100_000; from += pageSize) {
+    const { data, error } = await client.from(table).select(columns).order(orderColumn, { ascending: true }).range(from, from + pageSize - 1);
+    if (error) return { ok: false, rows: [], error: error.message };
+    const page = (data ?? []) as unknown as Record<string, unknown>[];
+    rows.push(...page);
+    if (page.length < pageSize) return { ok: true, rows };
+  }
+  return { ok: false, rows: [], error: `${table} list exceeded the page ceiling.` };
+}
+
+const KNOWN_SCHOOL_TIERS = new Set<string>([
+  "FBS_POWER_4",
+  "FBS_GROUP_OF_5",
+  "FCS",
+  "D2",
+  "D3",
+  "NAIA",
+  "JUCO",
+  "PREP",
+]);
+
+export async function fetchSchoolDivision(schoolId: string): Promise<string | null> {
+  const client = getServiceRoleClient();
+  if (!client || !schoolId) return null;
+  const { data, error } = await client.from("schools").select("tier").eq("school_id", schoolId).maybeSingle();
+  if (error || !data || typeof data.tier !== "string") return null;
+  if (!KNOWN_SCHOOL_TIERS.has(data.tier)) return null;
+  return tierToCollegeDivision(data.tier as DivisionTierEnum);
+}
+
+async function relationState(table: string): Promise<"present" | "missing" | "unreadable"> {
+  const client = getServiceRoleClient();
+  if (!client) return "unreadable";
+  const { error } = await client.from(table).select("*").limit(1);
+  if (!error) return "present";
+  const message = error.message ?? "";
+  if (/does not exist|schema cache|Could not find the table|PGRST205|42P01/i.test(message)) return "missing";
+  return "unreadable";
+}
+
+export async function persistTrustedDirectoryLocks(
+  locks: readonly { id: string; dataSource: string }[],
+): Promise<DirectoryPersistResult> {
+  const client = getServiceRoleClient();
+  if (!client) {
+    return { ok: false, upserted: 0, error: "SUPABASE_SERVICE_ROLE_KEY unset — trusted lock RAM only." };
+  }
+  if (locks.length === 0) return { ok: true, upserted: 0 };
+  const { error } = await client.from("directory_trusted_locks").upsert(
+    locks.map((lock) => ({
+      school_id: lock.id,
+      data_source: lock.dataSource,
+      updated_at: new Date().toISOString(),
+    })),
+    { onConflict: "school_id" },
+  );
+  if (error) return { ok: false, upserted: 0, error: error.message };
+  return { ok: true, upserted: locks.length };
 }
 
 export async function persistCoachesToPostgres(

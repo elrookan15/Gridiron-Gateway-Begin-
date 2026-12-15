@@ -1,4 +1,5 @@
 import express from "express";
+import crypto from "crypto";
 import http from "http";
 import path from "path";
 import { WebSocketServer, WebSocket } from "ws";
@@ -7,6 +8,7 @@ import { GoogleGenAI } from "@google/genai";
 import dotenv from "dotenv";
 import {
   evaluateComplianceGate,
+  COACHES_DB,
   executeAndLogComplianceGate,
   MESSAGE_SEND_ATTEMPTS_DB,
   RECRUITING_PERIODS_DB,
@@ -16,8 +18,10 @@ import { runComplianceTestSuite } from "./src/complianceTestSuite";
 import {
   clampMessageText,
   createRateLimiter,
+  createSocketRateLimiter,
   isContactMethod,
-  requireApiAuth,
+  apiAuthGate,
+  requireGatewayRoles,
   requireWebhookSecret,
   safeEqual,
   sanitizeErrorMessage,
@@ -30,6 +34,7 @@ import {
   type SidearmSeedProgram,
 } from "./src/sidearmDirectoryScraper";
 import { parseSchoolsCsv } from "./src/schoolsCsvImport";
+import { writeJsonArtifact } from "./src/ingestionUtils";
 import type {
   CanonicalProgramRecord,
   ClearinghouseStatus,
@@ -37,11 +42,49 @@ import type {
   NilEscrowCampaign,
   NilRegulatoryPlane,
 } from "./src/types";
-import { canReleaseNilEscrow } from "./src/lib/rallySafeReleaseGate";
+import { canReleaseNilEscrow, isTransientReleaseGateCode } from "./src/lib/rallySafeReleaseGate";
+import { verifySupabaseAccessToken } from "./src/lib/supabaseJwt";
+import {
+  auditRowsForSchool,
+  authorizeBioscanUpgrade,
+  bioscanUpgradeLogPath,
+  campaignReleaseAllowed,
+  campaignsForSchool,
+  escrowOfficerId,
+  isSidearmDirectoryUrl,
+  messagingFactsFromServer,
+  parentConsentsForPrincipal,
+  requireApiAuthorization,
+  telemetryRecipientAllowed,
+  telemetryReadAllowed,
+  schoolClaimsMatch,
+  consentWriteAllowed,
+  csvImportDecision,
+  directorySnapshotForTenant,
+  clearanceCoachAllowed,
+  clearanceAttribution,
+  athleteMessageCoachAllowed,
+  releaseMilestoneAllowed,
+  namespaceCsvCoachId,
+  csvCoachPublishAllowed,
+  webhookFundingAllowed,
+  escrowPersistAccepted,
+} from "./src/apiAuthorization";
+import {
+  listParentConsentAttestations,
+  listParentConsentAttestationsResult,
+  persistParentConsentAttestation,
+  revokeParentConsentAttestations,
+} from "./src/lib/parentConsentPersist";
+import { parseGatewayStaffRole } from "./src/lib/staffRbac";
 import {
   isDirectoryPostgresConfigured,
   persistCoachesToPostgres,
   persistProgramsToPostgres,
+  persistTrustedDirectoryLocks,
+  listTrustedDirectoryLocks,
+  listDirectoryCoaches,
+  fetchSchoolDivision,
 } from "./src/lib/directoryPersist";
 import {
   fetchBioscanTelemetry,
@@ -50,8 +93,20 @@ import {
   listLaserCombineEntries,
 } from "./src/lib/telemetryPersist";
 import {
+  fetchAthleteSchoolBinding,
+  persistAthleteSchoolBinding,
+} from "./src/lib/athleteSchoolPersist";
+import {
   listEscrowCampaigns,
+  listEscrowCampaignsResult,
+  fetchEscrowCampaign,
   persistEscrowCampaign,
+  persistEscrowWebhookApply,
+  releaseEscrowWithAudit,
+  claimStripeEvent,
+  finishStripeEvent,
+  releaseStripeEventClaim,
+  listEscrowAudit,
   type EscrowCampaignRecord,
 } from "./src/lib/escrowPersist";
 import { isServiceRoleConfigured } from "./src/lib/supabaseAdmin";
@@ -77,7 +132,6 @@ setComplianceAuditPersister(async (input) => {
   return { ok: true, id: `DEV-${Date.now()}` };
 });
 
-app.use(express.json({ limit: "2mb" }));
 
 // ---------------------------------------------------------------------------
 // Typed domain stores (in-memory until Supabase schema.sql is wired)
@@ -115,6 +169,7 @@ interface EscrowCampaign {
   stripeMilestoneVerified: boolean;
   athleteInTransferPortal: boolean;
   regulatoryPlane: NilRegulatoryPlane;
+  schoolId?: string;
 }
 
 interface RolePermissions {
@@ -126,7 +181,50 @@ interface RolePermissions {
 }
 
 const BIOSCAN_TELEMETRY_DB: Record<string, BioscanTelemetry> = {};
-const ACTIVE_WS_CLIENTS = new Set<WebSocket>();
+const ATHLETE_SCHOOL_DB = new Map<string, string>();
+const ESCROW_RELEASE_IN_FLIGHT = new Set<string>();
+
+async function athleteSchoolIdFor(athleteId: string): Promise<string | null> {
+  const cached = ATHLETE_SCHOOL_DB.get(athleteId);
+  if (cached) return cached;
+  const persisted = await fetchAthleteSchoolBinding(athleteId);
+  if (persisted) {
+    ATHLETE_SCHOOL_DB.set(athleteId, persisted);
+    return persisted;
+  }
+  return null;
+}
+
+async function rememberAthleteSchool(athleteId: string, schoolId: string): Promise<boolean> {
+  const persisted = await persistAthleteSchoolBinding(athleteId, schoolId);
+  if (!persisted.ok) return false;
+  ATHLETE_SCHOOL_DB.set(athleteId, schoolId);
+  return true;
+}
+
+async function directoryCoachesForBind(): Promise<{ coachId: string; schoolId: string }[]> {
+  const remote = await listDirectoryCoaches();
+  if (!remote.ok) return [];
+  return remote.coaches.filter((coach) => !coach.coachId.toLowerCase().includes("csv-coach-"));
+}
+
+async function trustedLocksForImport(): Promise<{ ok: boolean; locks: { id: string; dataSource: string }[] }> {
+  const remote = await listTrustedDirectoryLocks();
+  if (!remote.ok) return { ok: false, locks: [] };
+  return { ok: true, locks: remote.locks };
+}
+
+interface BioscanSocketClient {
+  ws: WebSocket;
+  userId: string;
+  role: string;
+  schoolId: string | null;
+  subscribedAthleteId: string;
+}
+
+const ACTIVE_WS_CLIENTS = new Map<WebSocket, BioscanSocketClient>();
+let PENDING_WS_UPGRADES = 0;
+const bioscanSocketLimit = createSocketRateLimiter({ windowMs: 60_000, max: 30 });
 
 /** In-memory program/coach directory mirror; Postgres is product SOT when service role is set. */
 const PROGRAM_DIRECTORY_DB: CanonicalProgramRecord[] = [];
@@ -320,7 +418,7 @@ const getGeminiClient = () => {
   });
 };
 
-const broadcastTelemetryUpdate = (athleteId: string, speedMph: number, load: number) => {
+const broadcastTelemetryUpdate = (athleteId: string, speedMph: number, load: number, athleteSchoolId: string | null) => {
   const payload = JSON.stringify({
     event: "TELEMETRY_UPDATE",
     data: {
@@ -328,13 +426,27 @@ const broadcastTelemetryUpdate = (athleteId: string, speedMph: number, load: num
       currentSpeedMph: speedMph,
       cumulativeLoad: load,
       isFatigued: load > 500,
+      source: "stored",
     },
   });
 
-  for (const ws of ACTIVE_WS_CLIENTS) {
-    if (ws.readyState === WebSocket.OPEN) {
-      ws.send(payload);
+  for (const client of ACTIVE_WS_CLIENTS.values()) {
+    if (client.ws.readyState !== WebSocket.OPEN) continue;
+    if (
+      !telemetryRecipientAllowed(
+        {
+          role: client.role,
+          userId: client.userId,
+          schoolId: client.schoolId,
+          subscribedAthleteId: client.subscribedAthleteId,
+        },
+        athleteId,
+        athleteSchoolId,
+      )
+    ) {
+      continue;
     }
+    client.ws.send(payload);
   }
 };
 
@@ -346,6 +458,18 @@ app.get("/api/health", (_req, res) => {
 // All other /api routes require Bearer token when configured
 app.use("/api", (req, res, next) => {
   if (req.path === "/health") return next();
+  preAuthRateLimit(req, res, next);
+});
+
+app.use(express.json({
+  limit: "2mb",
+  verify: (req, _res, buf) => {
+    (req as express.Request & { rawBody?: Buffer }).rawBody = Buffer.from(buf);
+  },
+}));
+
+app.use("/api", (req, res, next) => {
+  if (req.path === "/health") return next();
   // Webhooks use their own secret middleware (mounted below before this would re-auth).
   // Express strips the mount prefix, so path is relative to /api.
   if (
@@ -355,9 +479,16 @@ app.use("/api", (req, res, next) => {
   ) {
     return next();
   }
-  return requireApiAuth(req, res, next);
+  apiAuthGate(req, res, (err?: unknown) => {
+    if (err) {
+      next(err);
+      return;
+    }
+    requireApiAuthorization(req, res, next);
+  });
 });
 
+const preAuthRateLimit = createRateLimiter({ windowMs: 60_000, max: 120, name: "pre-auth" });
 const adminRateLimit = createRateLimiter({ windowMs: 60_000, max: 10, name: "admin-ingest" });
 
 // ============================================================================
@@ -372,6 +503,10 @@ app.post("/api/v1/admin/sync-cfbd", adminRateLimit, async (_req, res) => {
   try {
     const result = await syncCfbdTeams();
     const postgres = await upsertPrograms(result.programs);
+    const locks = await persistTrustedDirectoryLocks(result.programs.map((program) => ({ id: program.id, dataSource: "cfbd" })));
+    if (isServiceRoleConfigured() && !locks.ok) {
+      return res.status(503).json({ error: "TRUSTED_LOCK_NOT_PERSISTED", message: "CFBD sync did not persist the trusted directory lock." });
+    }
     return res.status(200).json({
       ...result,
       programsUpserted: result.count,
@@ -402,8 +537,18 @@ app.post("/api/v1/admin/scrape-sidearm", adminRateLimit, async (req, res) => {
       : undefined;
 
     if (schoolId && directoryUrl) {
+      if (!isSidearmDirectoryUrl(directoryUrl)) {
+        return res.status(400).json({
+          error: "SIDEARM_URL_REJECTED",
+          message: "Sidearm scrape URLs must be public https athletics hosts.",
+        });
+      }
       const coaches = await scrapeSidearmDirectory(schoolId, directoryUrl);
       const postgres = await upsertCoaches(coaches);
+      const locks = await persistTrustedDirectoryLocks([{ id: schoolId, dataSource: "sidearm_scrape" }]);
+      if (isServiceRoleConfigured() && !locks.ok) {
+        return res.status(503).json({ error: "TRUSTED_LOCK_NOT_PERSISTED", message: "Sidearm scrape did not persist the trusted directory lock." });
+      }
       return res.status(200).json({
         status: "success",
         count: coaches.length,
@@ -451,7 +596,7 @@ app.post("/api/v1/admin/scrape-sidearm", adminRateLimit, async (req, res) => {
  * Admin: JUCO/Prep CSV import — real parse via parseSchoolsCsv when csvText provided.
  * SchoolsCsvImporter depends on this contract (programsUpserted / coachesUpserted).
  */
-app.post("/api/v1/admin/import-schools-csv", adminRateLimit, async (req, res) => {
+app.post("/api/v1/admin/import-schools-csv", adminRateLimit, requireGatewayRoles(["HEAD_COACH_GM", "COMPLIANCE_OFFICER"]), async (req, res) => {
   try {
     const csvText = typeof req.body?.csvText === "string" ? req.body.csvText : "";
     if (!csvText.trim()) {
@@ -461,7 +606,7 @@ app.post("/api/v1/admin/import-schools-csv", adminRateLimit, async (req, res) =>
       });
     }
 
-    const result = parseSchoolsCsv(csvText);
+    const result = parseSchoolsCsv(csvText, { writeArtifact: false });
     if (!result.programs.length && result.errors.length) {
       return res.status(400).json({
         error: "CSV_VALIDATION_FAILED",
@@ -470,8 +615,53 @@ app.post("/api/v1/admin/import-schools-csv", adminRateLimit, async (req, res) =>
       });
     }
 
-    const schoolsPostgres = await upsertPrograms(result.programs);
-    const coachesPostgres = await upsertCoaches(result.coaches);
+    const caller = req as import("./src/serverSecurity").AuthenticatedApiRequest;
+    const tenantSchoolId = caller.gatewaySchoolId ?? null;
+    const programs = result.programs;
+    const coaches = caller.gatewayOps === true || !tenantSchoolId
+      ? result.coaches
+      : result.coaches.map((coach) => ({
+          ...coach,
+          coachId: namespaceCsvCoachId(tenantSchoolId, coach.coachId),
+        }));
+    const trusted = await trustedLocksForImport();
+    if (!trusted.ok) {
+      return res.status(503).json({
+        error: "TRUSTED_LOCK_UNAVAILABLE",
+        message: "Trusted directory locks could not be read. CSV import stayed closed.",
+      });
+    }
+    const csvDecision = csvImportDecision(
+      programs,
+      coaches,
+      trusted.locks,
+      tenantSchoolId,
+      caller.gatewayOps === true,
+    );
+    if (!csvDecision.ok) {
+      return res.status(403).json({
+        error: csvDecision.error,
+        message: "CSV import rejects foreign rows and cannot overwrite trusted program bindings.",
+      });
+    }
+
+    const artifactPath = writeJsonArtifact("schools_csv_import.json", {
+      importedAt: result.importedAt,
+      programs,
+      coaches: coaches.map((coach) => ({ coachId: coach.coachId, schoolId: coach.schoolId, fullName: coach.fullName })),
+      errors: result.errors,
+    });
+    const schoolsPostgres = await upsertPrograms(programs);
+    const publishCoaches = coaches.filter(() => csvCoachPublishAllowed("csv_bulk"));
+    const coachesPostgres = publishCoaches.length === 0
+      ? { ok: true, upserted: 0 }
+      : await upsertCoaches(publishCoaches);
+    for (const coach of coaches) {
+      const idx = COLLEGE_COACHES_DB.findIndex((row) => row.coachId === coach.coachId);
+      const redacted = { ...coach, email: null, officePhone: null };
+      if (idx >= 0) COLLEGE_COACHES_DB[idx] = redacted;
+      else COLLEGE_COACHES_DB.push(redacted);
+    }
 
     return res.status(200).json({
       status: "CSV_IMPORT_COMPLETE",
@@ -483,7 +673,7 @@ app.post("/api/v1/admin/import-schools-csv", adminRateLimit, async (req, res) =>
       errors: result.errors,
       totalProgramsInMemory: PROGRAM_DIRECTORY_DB.length,
       totalCoachesInMemory: COLLEGE_COACHES_DB.length,
-      artifactPath: result.artifactPath,
+      artifactPath,
       postgresConfigured: isDirectoryPostgresConfigured(),
       postgres: { schools: schoolsPostgres, coaches: coachesPostgres },
     });
@@ -496,14 +686,24 @@ app.post("/api/v1/admin/import-schools-csv", adminRateLimit, async (req, res) =>
   }
 });
 
-app.get("/api/v1/admin/directory-snapshot", (_req, res) => {
+app.get("/api/v1/admin/directory-snapshot", (req, res) => {
+  const caller = req as import("./src/serverSecurity").AuthenticatedApiRequest;
+  const snapshot = directorySnapshotForTenant(
+    PROGRAM_DIRECTORY_DB,
+    COLLEGE_COACHES_DB,
+    caller.gatewayOps === true ? null : caller.gatewaySchoolId ?? null,
+  );
+  const programs = caller.gatewayOps === true ? PROGRAM_DIRECTORY_DB : snapshot.programs;
+  const coaches = caller.gatewayOps === true
+    ? COLLEGE_COACHES_DB.map((coach) => ({ ...coach, email: null, officePhone: null }))
+    : snapshot.coaches;
   res.json({
-    programs: PROGRAM_DIRECTORY_DB,
-    coaches: COLLEGE_COACHES_DB,
+    programs,
+    coaches,
     totals: {
-      programs: PROGRAM_DIRECTORY_DB.length,
-      coaches: COLLEGE_COACHES_DB.length,
-      coachesMissingEmail: COLLEGE_COACHES_DB.filter((c) => !c.email).length,
+      programs: programs.length,
+      coaches: coaches.length,
+      coachesMissingEmail: coaches.filter((c) => !c.email).length,
     },
   });
 });
@@ -563,12 +763,55 @@ app.post("/api/messages/send", mutateRateLimit, async (req, res) => {
     return res.status(400).json({ error: "Missing message_text." });
   }
 
+  const caller = req as import("./src/serverSecurity").AuthenticatedApiRequest;
+  const callerRole = parseGatewayStaffRole(caller.gatewayRole);
+  if (callerRole !== "ATHLETE_RECRUIT" && coach_id !== caller.gatewayUserId) {
+    return res.status(403).json({
+      error: "SENDER_MISMATCH",
+      message: "coach_id must match the authenticated coach.",
+    });
+  }
+  const recipientSchool = await athleteSchoolIdFor(recruit_id);
+  if (!recipientSchool || !schoolClaimsMatch(recipientSchool, caller.gatewaySchoolId ?? null)) {
+    return res.status(403).json({
+      error: "RECIPIENT_UNBOUND",
+      message: "Messages require a recipient bound to a real athlete school.",
+    });
+  }
+  if (callerRole === "ATHLETE_RECRUIT") {
+    const athleteSchool = recipientSchool;
+    const boundCoaches = await directoryCoachesForBind();
+    if (!athleteMessageCoachAllowed(boundCoaches, coach_id, athleteSchool)) {
+      return res.status(403).json({
+        error: "COACH_UNBOUND",
+        message: "Athlete messages require a coach bound to the caller school.",
+      });
+    }
+  }
+  const persistedFacts = await listParentConsentAttestationsResult();
+  if (isServiceRoleConfigured() && !persistedFacts.ok) {
+    return res.status(503).json({
+      error: "CONSENT_UNREADABLE",
+      message: "Parent consent attestations were not readable.",
+    });
+  }
+  const facts = messagingFactsFromServer(
+    [...PARENT_CONSENT_DB, ...(persistedFacts.ok ? persistedFacts.records : [])],
+    recruit_id,
+    { schoolId: caller.gatewaySchoolId ?? null },
+  );
+  if (facts.athleteAge === null) {
+    return res.status(403).json({
+      error: "AGE_UNVERIFIED",
+      message: "Athlete age must come from a compliance-officer consent record.",
+    });
+  }
   const messagingGate = await executeAndLogComplianceGate({
-    schoolId: typeof req.body?.school_id === "string" ? req.body.school_id : "unspecified",
+    schoolId: caller.gatewaySchoolId ?? "unspecified",
     coachId: coach_id,
     athleteId: recruit_id,
-    athleteAge: typeof req.body?.athlete_age === "number" ? req.body.athlete_age : 0,
-    hasParentalConsent: req.body?.has_parental_consent === true,
+    athleteAge: facts.athleteAge,
+    hasParentalConsent: facts.hasParentalConsent,
     messagePayload: safeText,
     actionType: "DIRECT_MESSAGE",
   });
@@ -586,6 +829,16 @@ app.post("/api/messages/send", mutateRateLimit, async (req, res) => {
   }
 
   // Ignore any client compliance override fields — period table re-evaluates server-side
+  const fixtureCoach = coach_id in COACHES_DB;
+  const schoolDivision = fixtureCoach ? null : await fetchSchoolDivision(recipientSchool);
+  if (!fixtureCoach && !schoolDivision) {
+    return res.status(403).json({
+      error: "MESSAGE_BLOCKED_BY_COMPLIANCE_GATE",
+      decision: "error",
+      reason: "Coach division was not verified for this school.",
+      timestamp: new Date().toISOString(),
+    });
+  }
   const result = evaluateComplianceGate({
     coach_id,
     recruit_id,
@@ -593,6 +846,10 @@ app.post("/api/messages/send", mutateRateLimit, async (req, res) => {
     writeAuditLog: true,
     message_text: safeText,
     raw_request_body: req.body,
+    school_id: caller.gatewaySchoolId ?? undefined,
+    verifiedActor: schoolDivision
+      ? { coachId: coach_id, recruitId: recruit_id, division: schoolDivision, classYear: "unverified" }
+      : undefined,
   });
 
   if (result.decision !== "allowed") {
@@ -624,17 +881,43 @@ function isComplianceActionType(
 
 app.post("/api/v1/compliance/messaging-clearance", mutateRateLimit, async (req, res) => {
   const body = req.body ?? {};
-  const schoolId = typeof body.schoolId === "string" ? body.schoolId.trim() : "";
+  const caller = req as import("./src/serverSecurity").AuthenticatedApiRequest;
+  const schoolId = caller.gatewaySchoolId ?? "";
   const coachId = typeof body.coachId === "string" ? body.coachId.trim() : "";
   const athleteId = typeof body.athleteId === "string" ? body.athleteId.trim() : "";
-  const athleteAge = typeof body.athleteAge === "number" ? body.athleteAge : Number.NaN;
   const messagePayload = typeof body.messagePayload === "string" ? body.messagePayload : "";
   const actionType = body.actionType;
+  const persistedFacts = await listParentConsentAttestationsResult();
+  if (isServiceRoleConfigured() && !persistedFacts.ok) {
+    return res.status(503).json({
+      error: "CONSENT_UNREADABLE",
+      message: "Parent consent attestations were not readable.",
+    });
+  }
+  const facts = messagingFactsFromServer(
+    [...PARENT_CONSENT_DB, ...(persistedFacts.ok ? persistedFacts.records : [])],
+    athleteId,
+    { schoolId: schoolId || null },
+  );
 
-  if (!schoolId || !coachId || !athleteId || !Number.isFinite(athleteAge)) {
+  if (!schoolId || !coachId || !athleteId) {
     return res.status(400).json({
       error: "INVALID_CLEARANCE_REQUEST",
-      message: "schoolId, coachId, athleteId, and athleteAge are required.",
+      message: "schoolId, coachId, and athleteId are required.",
+    });
+  }
+  const boundCoaches = await directoryCoachesForBind();
+  const attribution = clearanceAttribution(caller.gatewayRole ?? null, caller.gatewayUserId ?? null, coachId, boundCoaches, schoolId);
+  if (!attribution.ok) {
+    return res.status(403).json({
+      error: "COACH_UNBOUND",
+      message: "Clearance attribution must match the authenticated coach or a directory coach on the caller school.",
+    });
+  }
+  if (facts.athleteAge === null) {
+    return res.status(403).json({
+      error: "AGE_UNVERIFIED",
+      message: "Athlete age must come from a compliance-officer consent record.",
     });
   }
 
@@ -647,13 +930,12 @@ app.post("/api/v1/compliance/messaging-clearance", mutateRateLimit, async (req, 
 
   const evaluation = await executeAndLogComplianceGate({
     schoolId,
-    coachId,
+    coachId: attribution.coachId,
     athleteId,
-    athleteAge,
-    hasParentalConsent: body.hasParentalConsent === true,
+    athleteAge: facts.athleteAge,
+    hasParentalConsent: facts.hasParentalConsent,
     messagePayload: clampMessageText(messagePayload) ?? "",
     actionType,
-    evalDate: typeof body.evalDate === "string" ? body.evalDate : undefined,
   });
 
   return res.status(evaluation.isCleared ? 200 : 403).json({
@@ -665,10 +947,12 @@ app.post("/api/v1/compliance/messaging-clearance", mutateRateLimit, async (req, 
   });
 });
 
-app.get("/api/compliance/audit-logs", (_req, res) => {
+app.get("/api/compliance/audit-logs", (req, res) => {
+  const caller = req as import("./src/serverSecurity").AuthenticatedApiRequest;
+  const logs = auditRowsForSchool(MESSAGE_SEND_ATTEMPTS_DB, caller.gatewaySchoolId ?? null);
   res.json({
-    total_logs: MESSAGE_SEND_ATTEMPTS_DB.length,
-    logs: MESSAGE_SEND_ATTEMPTS_DB,
+    total_logs: logs.length,
+    logs,
   });
 });
 
@@ -692,8 +976,10 @@ interface LaserCombineRecord {
   laserThreeConeTime: number;
   verticalJumpInches: number;
   broadJumpInches: number;
-  badge: "⚡ Laser Verified";
+  badge: string;
   timestamp: string;
+  athleteId?: string;
+  schoolId?: string;
 }
 
 interface ParentConsentDbRecord {
@@ -704,101 +990,141 @@ interface ParentConsentDbRecord {
   parentEmail: string;
   consentScope: string[];
   nilEscrowDisclosureAcknowledged: boolean;
-  minorSafetyStatus: "COPPA_FERPA_VERIFIED";
-  coppaComplianceStatus: "COPPA / FERPA Verified";
+  minorSafetyStatus: "COPPA_FERPA_VERIFIED" | "PENDING_PARENT_VERIFICATION";
+  coppaComplianceStatus: "COPPA / FERPA Verified" | "Pending parent verification";
+  athleteAge?: number;
+  schoolId?: string;
+  revokedAt?: string | null;
+  expiresAt?: string | null;
   timestamp: string;
 }
 
 const LASER_COMBINE_DB: LaserCombineRecord[] = [];
 const PARENT_CONSENT_DB: ParentConsentDbRecord[] = [];
 
+async function ingestLaserReading(req: express.Request, res: express.Response) {
+  try {
+    const {
+      athleteName,
+      combineEventName,
+      laserFortyTime,
+      laserShuttleTime,
+      laserThreeConeTime,
+      verticalJumpInches,
+      broadJumpInches,
+    } = req.body ?? {};
+
+    if (typeof athleteName !== "string" || !athleteName.trim()) {
+      return res.status(400).json({
+        error: "MISSING_LASER_TELEMETRY",
+        message: "athleteName is required.",
+      });
+    }
+
+    const laserCaller = req as import("./src/serverSecurity").AuthenticatedApiRequest;
+    const laserAthleteId = typeof req.body?.athleteId === "string" ? req.body.athleteId.trim() : "";
+    const athleteSchool = laserAthleteId ? await athleteSchoolIdFor(laserAthleteId) : null;
+    if (laserCaller.gatewayUserId) {
+      if (!telemetryReadAllowed(laserCaller.gatewayRole ?? null, laserCaller.gatewayUserId, laserCaller.gatewaySchoolId ?? null, laserAthleteId, athleteSchool)) {
+        return res.status(403).json({
+          error: "LASER_ATHLETE_UNBOUND",
+          message: "Laser readings require an athlete id bound to the caller school.",
+        });
+      }
+    } else if (!laserAthleteId || !athleteSchool) {
+      return res.status(403).json({
+        error: "LASER_ATHLETE_UNBOUND",
+        message: "Laser readings require an athlete id bound to a school.",
+      });
+    }
+
+    const forty = Number(laserFortyTime);
+    if (!Number.isFinite(forty) || forty <= 0) {
+      return res.status(400).json({
+        error: "MISSING_LASER_TELEMETRY",
+        message: "laserFortyTime must be a positive number.",
+      });
+    }
+
+    const hardwareIngress = Boolean((req as express.Request & { laserHardwareVerified?: boolean }).laserHardwareVerified);
+    const record: LaserCombineRecord = {
+      id: `las_${Date.now()}`,
+      athleteName: athleteName.trim(),
+      athleteId: laserAthleteId,
+      schoolId: athleteSchool ?? laserCaller.gatewaySchoolId ?? undefined,
+      combineEventName:
+        typeof combineEventName === "string" && combineEventName.trim()
+          ? combineEventName.trim()
+          : "Regional Combine Showcase",
+      laserFortyTime: forty,
+      laserShuttleTime: Number(laserShuttleTime) || 0,
+      laserThreeConeTime: Number(laserThreeConeTime) || 0,
+      verticalJumpInches: Number(verticalJumpInches) || 0,
+      broadJumpInches: Number(broadJumpInches) || 0,
+      badge: hardwareIngress ? "⚡ Laser Verified" : "Unverified caller reading",
+      timestamp: new Date().toISOString(),
+    };
+
+    const postgres = await persistLaserCombineEntry(record);
+    if (!postgres.ok) {
+      return res.status(503).json({
+        error: "LASER_NOT_PERSISTED",
+        message: "Laser reading was not persisted. No verified badge was issued.",
+        postgres,
+      });
+    }
+    LASER_COMBINE_DB.unshift(record);
+
+    return res.status(201).json({
+      status: "LASER_TIMING_INGESTED",
+      id: record.id,
+      badge: record.badge,
+      athleteName: record.athleteName,
+      combineEventName: record.combineEventName,
+      laserFortyTime: record.laserFortyTime,
+      laserShuttleTime: record.laserShuttleTime,
+      laserThreeConeTime: record.laserThreeConeTime,
+      verticalJumpInches: record.verticalJumpInches,
+      broadJumpInches: record.broadJumpInches,
+      timestamp: record.timestamp,
+      postgresConfigured: isServiceRoleConfigured(),
+      postgres,
+    });
+  } catch (err: unknown) {
+    console.error("Laser ingest error:", err);
+    return res.status(500).json({
+      error: sanitizeErrorMessage(err, "Failed to ingest laser combine telemetry."),
+    });
+  }
+}
+
+app.post("/api/v1/combines/laser-readings", async (req, res) => {
+  await ingestLaserReading(req, res);
+});
+
 app.post(
   "/api/v1/combines/webhooks/laser",
   requireWebhookSecret("x-laser-secret", "LASER_WEBHOOK_SECRET"),
   async (req, res) => {
-    try {
-      const {
-        athleteName,
-        combineEventName,
-        laserFortyTime,
-        laserShuttleTime,
-        laserThreeConeTime,
-        verticalJumpInches,
-        broadJumpInches,
-      } = req.body ?? {};
-
-      if (typeof athleteName !== "string" || !athleteName.trim()) {
-        return res.status(400).json({
-          error: "MISSING_LASER_TELEMETRY",
-          message: "athleteName is required.",
-        });
-      }
-
-      const forty = Number(laserFortyTime);
-      if (!Number.isFinite(forty) || forty <= 0) {
-        return res.status(400).json({
-          error: "MISSING_LASER_TELEMETRY",
-          message: "laserFortyTime must be a positive number.",
-        });
-      }
-
-      const record: LaserCombineRecord = {
-        id: `las_${Date.now()}`,
-        athleteName: athleteName.trim(),
-        combineEventName:
-          typeof combineEventName === "string" && combineEventName.trim()
-            ? combineEventName.trim()
-            : "Regional Combine Showcase",
-        laserFortyTime: forty,
-        laserShuttleTime: Number(laserShuttleTime) || 0,
-        laserThreeConeTime: Number(laserThreeConeTime) || 0,
-        verticalJumpInches: Number(verticalJumpInches) || 0,
-        broadJumpInches: Number(broadJumpInches) || 0,
-        badge: "⚡ Laser Verified",
-        timestamp: new Date().toISOString(),
-      };
-
-      LASER_COMBINE_DB.unshift(record);
-      const postgres = await persistLaserCombineEntry(record);
-
-      return res.status(201).json({
-        status: "LASER_TIMING_INGESTED",
-        id: record.id,
-        badge: record.badge,
-        athleteName: record.athleteName,
-        combineEventName: record.combineEventName,
-        laserFortyTime: record.laserFortyTime,
-        laserShuttleTime: record.laserShuttleTime,
-        laserThreeConeTime: record.laserThreeConeTime,
-        verticalJumpInches: record.verticalJumpInches,
-        broadJumpInches: record.broadJumpInches,
-        timestamp: record.timestamp,
-        postgresConfigured: isServiceRoleConfigured(),
-        postgres,
-      });
-    } catch (err: unknown) {
-      console.error("Laser webhook error:", err);
-      return res.status(500).json({
-        error: sanitizeErrorMessage(err, "Failed to ingest laser combine telemetry."),
-      });
-    }
-  }
+    (req as express.Request & { laserHardwareVerified?: boolean }).laserHardwareVerified = true;
+    await ingestLaserReading(req, res);
+  },
 );
 
-app.get("/api/v1/combines/laser-entries", async (_req, res) => {
+app.get("/api/v1/combines/laser-entries", async (req, res) => {
+  const caller = req as import("./src/serverSecurity").AuthenticatedApiRequest;
   const fromPg = await listLaserCombineEntries(200);
-  const merged =
-    fromPg.length > 0
-      ? fromPg
-      : LASER_COMBINE_DB;
+  const sourceRows = fromPg.length > 0 ? fromPg : LASER_COMBINE_DB;
+  const callerSchool = caller.gatewaySchoolId ?? null;
+  const entries = sourceRows.filter((entry) => schoolClaimsMatch(entry.schoolId, callerSchool));
   res.json({
-    total: merged.length,
-    entries: merged,
+    total: entries.length,
+    entries,
     source: fromPg.length > 0 ? "postgres" : "memory",
   });
 });
 
-app.post("/api/v1/compliance/parent-consent", mutateRateLimit, (req, res) => {
+app.post("/api/v1/compliance/parent-consent", mutateRateLimit, async (req, res) => {
   try {
     const body = req.body ?? {};
     const athleteId = typeof body.athleteId === "string" ? body.athleteId.trim() : "";
@@ -843,9 +1169,56 @@ app.post("/api/v1/compliance/parent-consent", mutateRateLimit, (req, res) => {
       });
     }
 
+    const caller = req as import("./src/serverSecurity").AuthenticatedApiRequest;
+    const callerRole = parseGatewayStaffRole(caller.gatewayRole);
+    const athleteRequest = callerRole === "ATHLETE_RECRUIT";
+    const officerRequest = callerRole === "COMPLIANCE_OFFICER";
+    if (!athleteRequest && !officerRequest) {
+      return res.status(403).json({
+        error: "FORBIDDEN",
+        message: "Consent verification requires a compliance officer.",
+      });
+    }
+    const officerAge = typeof body.athleteAge === "number" ? body.athleteAge : Number.NaN;
+    if (officerRequest && (!Number.isInteger(officerAge) || officerAge < 0 || officerAge > 120)) {
+      return res.status(400).json({
+        error: "AGE_REQUIRED",
+        message: "Compliance officers must attest athleteAge as an integer from 0 to 120.",
+      });
+    }
+    const boundAthleteId = athleteRequest && caller.gatewayUserId ? caller.gatewayUserId : athleteId;
+    let athleteSchool = await athleteSchoolIdFor(boundAthleteId);
+    if (athleteSchool && caller.gatewaySchoolId && !schoolClaimsMatch(athleteSchool, caller.gatewaySchoolId)) {
+      return res.status(403).json({
+        error: "CONSENT_TENANT_MISMATCH",
+        message: "Consent cannot claim an athlete already bound to another school.",
+      });
+    }
+    if (!athleteSchool && athleteRequest && caller.gatewaySchoolId && boundAthleteId === caller.gatewayUserId) {
+      const bound = await rememberAthleteSchool(boundAthleteId, caller.gatewaySchoolId);
+      if (!bound) {
+        return res.status(503).json({
+          error: "ATHLETE_SCHOOL_NOT_PERSISTED",
+          message: "Athlete school binding was not persisted before consent.",
+        });
+      }
+      athleteSchool = caller.gatewaySchoolId;
+    }
+    if (!athleteSchool && officerRequest) {
+      return res.status(403).json({
+        error: "ATHLETE_UNBOUND",
+        message: "An officer cannot claim an athlete school that is not already bound.",
+      });
+    }
+    if (!athleteSchool || !consentWriteAllowed(callerRole, boundAthleteId, caller.gatewayUserId ?? null, caller.gatewaySchoolId ?? null, athleteSchool)) {
+      return res.status(403).json({
+        error: "CONSENT_TENANT_MISMATCH",
+        message: "Consent can be recorded only for an athlete in the caller school.",
+      });
+    }
     const record: ParentConsentDbRecord = {
-      id: `consent_${Date.now()}`,
-      athleteId,
+      id: `consent_${crypto.randomUUID()}`,
+      athleteId: boundAthleteId,
       athleteName,
       parentName,
       parentEmail: parentEmail.toLowerCase(),
@@ -853,11 +1226,36 @@ app.post("/api/v1/compliance/parent-consent", mutateRateLimit, (req, res) => {
         ? consentScope.filter((s: unknown) => typeof s === "string")
         : ["Messaging Consent", "NIL Escrow Authorization"],
       nilEscrowDisclosureAcknowledged: true,
-      minorSafetyStatus: "COPPA_FERPA_VERIFIED",
-      coppaComplianceStatus: "COPPA / FERPA Verified",
+      minorSafetyStatus: athleteRequest ? "PENDING_PARENT_VERIFICATION" : "COPPA_FERPA_VERIFIED",
+      coppaComplianceStatus: athleteRequest ? "Pending parent verification" : "COPPA / FERPA Verified",
+      athleteAge: officerRequest ? officerAge : undefined,
+      schoolId: caller.gatewaySchoolId ?? undefined,
       timestamp: new Date().toISOString(),
     };
+    if (!athleteSchool || !schoolClaimsMatch(athleteSchool, caller.gatewaySchoolId ?? null)) {
+      return res.status(403).json({
+        error: "CONSENT_TENANT_MISMATCH",
+        message: "Consent can be recorded only for an athlete in the caller school.",
+      });
+    }
 
+    const postgres = await persistParentConsentAttestation({
+      id: record.id,
+      athleteId: record.athleteId,
+      schoolId: record.schoolId ?? caller.gatewaySchoolId ?? "",
+      athleteAge: record.athleteAge,
+      minorSafetyStatus: record.minorSafetyStatus,
+      consentScope: record.consentScope,
+      revokedAt: null,
+      expiresAt: record.expiresAt ?? null,
+      timestamp: record.timestamp,
+    });
+    if (process.env.NODE_ENV === "production" && !postgres.ok) {
+      return res.status(503).json({
+        error: "CONSENT_NOT_PERSISTED",
+        message: "Parent consent was not persisted.",
+      });
+    }
     PARENT_CONSENT_DB.unshift(record);
 
     return res.status(200).json({
@@ -866,7 +1264,7 @@ app.post("/api/v1/compliance/parent-consent", mutateRateLimit, (req, res) => {
       consentId: record.id,
       coppaComplianceStatus: record.coppaComplianceStatus,
       minorSafetyStatus: record.minorSafetyStatus,
-      safetyStatus: "CONSENT_GRANTED",
+      safetyStatus: athleteRequest ? "CONSENT_PENDING" : "CONSENT_GRANTED",
       athleteId: record.athleteId,
       athleteName: record.athleteName,
       parentName: record.parentName,
@@ -884,8 +1282,58 @@ app.post("/api/v1/compliance/parent-consent", mutateRateLimit, (req, res) => {
   }
 });
 
-app.get("/api/v1/compliance/parent-consent", (_req, res) => {
-  res.json({ total: PARENT_CONSENT_DB.length, consents: PARENT_CONSENT_DB });
+app.post("/api/v1/compliance/parent-consent/revoke", mutateRateLimit, async (req, res) => {
+  const caller = req as import("./src/serverSecurity").AuthenticatedApiRequest;
+  const callerRole = parseGatewayStaffRole(caller.gatewayRole);
+  const athleteId = typeof req.body?.athleteId === "string" ? req.body.athleteId.trim() : "";
+  const boundAthleteId = callerRole === "ATHLETE_RECRUIT" && caller.gatewayUserId ? caller.gatewayUserId : athleteId;
+  const athleteSchool = boundAthleteId ? await athleteSchoolIdFor(boundAthleteId) : null;
+  if (!boundAthleteId || !athleteSchool || !consentWriteAllowed(callerRole, boundAthleteId, caller.gatewayUserId ?? null, caller.gatewaySchoolId ?? null, athleteSchool)) {
+    return res.status(403).json({
+      error: "CONSENT_TENANT_MISMATCH",
+      message: "Consent revocation requires the athlete or an officer in the bound school.",
+    });
+  }
+  const revokedAt = new Date().toISOString();
+  const postgres = await revokeParentConsentAttestations(boundAthleteId, athleteSchool, revokedAt);
+  if (!postgres.ok) {
+    return res.status(503).json({
+      error: "CONSENT_NOT_REVOKED",
+      message: "Consent revocation was not persisted.",
+    });
+  }
+  if (postgres.upserted < 1) {
+    return res.status(409).json({
+      error: "CONSENT_NOT_REVOKED",
+      message: "Consent revocation matched no active attestation for this school.",
+    });
+  }
+  for (const record of PARENT_CONSENT_DB) {
+    if (record.athleteId === boundAthleteId && schoolClaimsMatch(record.schoolId, athleteSchool)) record.revokedAt = revokedAt;
+  }
+  return res.status(200).json({ status: "CONSENT_REVOKED", athleteId: boundAthleteId, revokedAt });
+});
+
+app.get("/api/v1/compliance/parent-consent", async (req, res) => {
+  const caller = req as import("./src/serverSecurity").AuthenticatedApiRequest;
+  const callerRole = parseGatewayStaffRole(caller.gatewayRole);
+  const persisted = await listParentConsentAttestationsResult();
+  if (isServiceRoleConfigured() && !persisted.ok) {
+    return res.status(503).json({
+      error: "CONSENT_UNREADABLE",
+      message: "Parent consent attestations were not readable.",
+    });
+  }
+  const visible = parentConsentsForPrincipal(
+    [...PARENT_CONSENT_DB, ...(persisted.ok ? persisted.records : [])],
+    callerRole,
+    caller.gatewayUserId ?? null,
+  );
+  const consents =
+    callerRole === "COMPLIANCE_OFFICER"
+      ? visible.filter((record) => Boolean(caller.gatewaySchoolId) && schoolClaimsMatch(record.schoolId, caller.gatewaySchoolId))
+      : visible;
+  res.json({ total: consents.length, consents });
 });
 
 app.post("/api/compliance/run-tests", mutateRateLimit, (_req, res) => {
@@ -1079,7 +1527,7 @@ app.post(
     BIOSCAN_TELEMETRY_DB[athlete_external_id] = normalizedTelemetry;
     const postgres = await persistBioscanTelemetry(normalizedTelemetry);
 
-    broadcastTelemetryUpdate(athlete_external_id, maxVelocity || 22.8, load || 512.0);
+    broadcastTelemetryUpdate(athlete_external_id, maxVelocity, load, await athleteSchoolIdFor(athlete_external_id));
 
     console.log(
       `[BioScan Ingress] Telemetry accepted & WS broadcast for athlete ${athlete_external_id} (${maxVelocity} MPH)`
@@ -1100,6 +1548,15 @@ app.get("/api/v1/bioscan/telemetry/:athleteId", async (req, res) => {
   const { athleteId } = req.params;
   if (!athleteId || athleteId.length > 128) {
     return res.status(400).json({ error: "INVALID_ATHLETE_ID" });
+  }
+
+  const caller = req as import("./src/serverSecurity").AuthenticatedApiRequest;
+  const athleteSchoolId = await athleteSchoolIdFor(athleteId);
+  if (!telemetryReadAllowed(caller.gatewayRole ?? null, caller.gatewayUserId ?? null, caller.gatewaySchoolId ?? null, athleteId, athleteSchoolId)) {
+    return res.status(403).json({
+      error: "TELEMETRY_TENANT_MISMATCH",
+      message: "Telemetry reads are limited to the caller athlete or school.",
+    });
   }
 
   const fromMemory = BIOSCAN_TELEMETRY_DB[athleteId];
@@ -1139,7 +1596,7 @@ app.post("/api/v1/rallysafe/campaigns", mutateRateLimit, async (req, res) => {
     });
   }
 
-  const campaignId = `cmp_${Date.now()}`;
+  const campaignId = `cmp_${crypto.randomUUID()}`;
   const stripeClientSecret = `pi_mock_${Date.now()}_secret_${Math.random().toString(36).substring(2, 9)}`;
 
   const newCampaign: EscrowCampaign = {
@@ -1160,10 +1617,20 @@ app.post("/api/v1/rallysafe/campaigns", mutateRateLimit, async (req, res) => {
     stripeMilestoneVerified: false,
     athleteInTransferPortal: false,
     regulatoryPlane: "THIRD_PARTY_NIL_GO",
+    schoolId: (req as import("./src/serverSecurity").AuthenticatedApiRequest).gatewaySchoolId ?? undefined,
   };
 
-  ESCROW_CAMPAIGNS_DB.push(newCampaign);
   const postgres = await persistEscrowCampaign(newCampaign as EscrowCampaignRecord);
+  if (!escrowPersistAccepted(postgres.ok)) {
+    return res.status(503).json({
+      error: "ESCROW_NOT_PERSISTED",
+      message: "Escrow campaign was not persisted.",
+      campaignId,
+      postgresConfigured: isServiceRoleConfigured(),
+      postgres,
+    });
+  }
+  ESCROW_CAMPAIGNS_DB.push(newCampaign);
 
   console.log(
     `[RallySafe FinTech] Campaign ${campaignId} created PENDING (CSC NIL Go). Sponsor ${sponsorId} ($${(amountUsd / 100).toFixed(2)})`
@@ -1181,14 +1648,23 @@ app.post("/api/v1/rallysafe/campaigns", mutateRateLimit, async (req, res) => {
   });
 });
 
-app.get("/api/v1/rallysafe/campaigns", async (_req, res) => {
-  const fromPg = await listEscrowCampaigns();
+app.get("/api/v1/rallysafe/campaigns", async (req, res) => {
+  const listedCampaigns = await listEscrowCampaignsResult();
+  if (isServiceRoleConfigured() && !listedCampaigns.ok) {
+    return res.status(503).json({
+      error: "ESCROW_LIST_UNAVAILABLE",
+      message: "Escrow campaigns were not readable.",
+    });
+  }
+  const fromPg = listedCampaigns.ok ? listedCampaigns.campaigns : [];
   const source = fromPg.length > 0 ? fromPg : ESCROW_CAMPAIGNS_DB;
+  const callerSchool = (req as import("./src/serverSecurity").AuthenticatedApiRequest).gatewaySchoolId ?? null;
+  const scoped = campaignsForSchool(source, callerSchool);
   return res.json({
     plane: "THIRD_PARTY_NIL_GO",
     excludedPlane: "INSTITUTIONAL_CAPS",
     source: fromPg.length > 0 ? "postgres" : "memory",
-    campaigns: source
+    campaigns: scoped
       .filter((c) => c.regulatoryPlane === "THIRD_PARTY_NIL_GO")
       .map((c) => toNilEscrowCampaign(c as EscrowCampaign)),
   });
@@ -1197,6 +1673,15 @@ app.get("/api/v1/rallysafe/campaigns", async (_req, res) => {
 app.post("/api/v1/rallysafe/campaigns/:campaignId/release", mutateRateLimit, async (req, res) => {
   const { campaignId } = req.params;
   const { milestoneId, verificationProofUrl, complianceOfficerId } = req.body ?? {};
+  const releaseCaller = req as import("./src/serverSecurity").AuthenticatedApiRequest;
+  const officerId = escrowOfficerId(releaseCaller.gatewayUserId ?? null, complianceOfficerId);
+  if (!officerId) {
+    return res.status(403).json({
+      error: "OFFICER_MISMATCH",
+      message: "complianceOfficerId must match the authenticated officer.",
+      campaignId,
+    });
+  }
 
   if (typeof milestoneId !== "string" || typeof verificationProofUrl !== "string") {
     return res.status(400).json({
@@ -1220,11 +1705,36 @@ app.post("/api/v1/rallysafe/campaigns/:campaignId/release", mutateRateLimit, asy
     });
   }
 
-  const campaign = ESCROW_CAMPAIGNS_DB.find(
+  const fetched = isServiceRoleConfigured() ? await fetchEscrowCampaign(campaignId) : { ok: true, campaign: null };
+  if (!fetched.ok) {
+    return res.status(503).json({
+      error: "ESCROW_CAMPAIGN_UNAVAILABLE",
+      message: "Escrow campaign was not readable.",
+    });
+  }
+  const campaign = fetched.campaign ?? ESCROW_CAMPAIGNS_DB.find(
     (c) => c.campaignId === campaignId || c.id === campaignId
   );
   if (!campaign) {
     return res.status(404).json({ error: "CAMPAIGN_NOT_FOUND", campaignId });
+  }
+  const held = campaign.heldCents ?? campaign.amountUsdCents;
+  if (!releaseMilestoneAllowed(campaign.campaignId, milestoneId, campaign.escrowStatus, held)) {
+    return res.status(403).json({
+      error: "MILESTONE_NOT_RELEASABLE",
+      message: "Release requires the pending milestone and a campaign that is not already released.",
+      campaignId,
+      milestoneId,
+    });
+  }
+
+  const callerSchool = (req as import("./src/serverSecurity").AuthenticatedApiRequest).gatewaySchoolId ?? null;
+  if (!campaignReleaseAllowed(campaign.schoolId, callerSchool)) {
+    return res.status(403).json({
+      error: "TENANT_MISMATCH",
+      message: "Escrow release requires a campaign school_id that matches the caller tenant.",
+      campaignId,
+    });
   }
 
   const portalLocked =
@@ -1258,33 +1768,68 @@ app.post("/api/v1/rallysafe/campaigns/:campaignId/release", mutateRateLimit, asy
     });
   }
 
+  if (ESCROW_RELEASE_IN_FLIGHT.has(campaign.campaignId)) {
+    return res.status(409).json({
+      error: "ESCROW_RELEASE_IN_FLIGHT",
+      message: "Another release for this campaign is already in progress.",
+      campaignId,
+    });
+  }
+  ESCROW_RELEASE_IN_FLIGHT.add(campaign.campaignId);
+  try {
   const stripeTransferId = `tr_mock_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
-  const held = campaign.heldCents ?? campaign.amountUsdCents;
-  campaign.disbursedCents = (campaign.disbursedCents ?? 0) + held;
+  const nextDisbursed = (campaign.disbursedCents ?? 0) + held;
+  const postgres = await releaseEscrowWithAudit({
+    campaign: {
+      ...(campaign as EscrowCampaignRecord),
+      disbursedCents: nextDisbursed,
+      heldCents: held,
+    },
+    milestoneId,
+    officerId,
+    transferId: stripeTransferId,
+    schoolId: campaign.schoolId ?? callerSchool,
+  });
+  if (!escrowPersistAccepted(postgres.ok)) {
+    return res.status(postgres.error === "ESCROW_RELEASE_CONFLICT" || postgres.error?.includes("ESCROW_RELEASE_CONFLICT") ? 409 : 503).json({
+      error: postgres.error?.includes("ESCROW_RELEASE_CONFLICT") ? "ESCROW_RELEASE_CONFLICT" : "ESCROW_NOT_PERSISTED",
+      message: "Escrow release and audit were not committed together. The campaign stays unreleased.",
+      campaignId,
+      postgresConfigured: isServiceRoleConfigured(),
+      postgres,
+    });
+  }
+  campaign.disbursedCents = nextDisbursed;
   campaign.heldCents = 0;
   campaign.escrowStatus = "RELEASED";
-  const postgres = await persistEscrowCampaign(campaign as EscrowCampaignRecord);
+  const memoryCampaign = ESCROW_CAMPAIGNS_DB.find((row) => row.campaignId === campaign.campaignId || row.id === campaign.campaignId);
+  if (memoryCampaign && memoryCampaign !== campaign) {
+    memoryCampaign.disbursedCents = nextDisbursed;
+    memoryCampaign.heldCents = 0;
+    memoryCampaign.escrowStatus = "RELEASED";
+  }
 
   const auditEntry = {
     event: "ESCROW_MILESTONE_RELEASE",
     campaignId,
     milestoneId,
     verificationProofUrl,
-    complianceOfficerId:
-      typeof complianceOfficerId === "string" ? complianceOfficerId : "UNASSIGNED",
+    complianceOfficerId: officerId,
     stripeTransferId,
     timestamp: new Date().toISOString(),
     status: "RELEASED",
     clearinghouseStatus: campaign.clearinghouseStatus,
+    transferKind: "mock",
   };
 
   console.log(
-    `[RallySafe FinTech] Escrow funds released for campaign ${campaignId} via ${stripeTransferId} (CSC CLEARED + HMAC)`,
+    `[RallySafe FinTech] Mock transfer recorded for campaign ${campaignId} via ${stripeTransferId}. This is not a Stripe Transfer.`,
   );
 
   return res.status(200).json({
     status: "RELEASED",
-    message: "Funds released via Stripe Transfer after CSC CLEARED + HMAC milestone verification.",
+    message: "Mock transfer recorded after CSC CLEARED and milestone checks. This is not a Stripe Transfer.",
+    transferKind: "mock",
     campaignId,
     milestoneId,
     stripeTransferId,
@@ -1292,6 +1837,9 @@ app.post("/api/v1/rallysafe/campaigns/:campaignId/release", mutateRateLimit, asy
     postgres,
     auditEntry,
   });
+  } finally {
+    ESCROW_RELEASE_IN_FLIGHT.delete(campaign.campaignId);
+  }
 });
 
 app.post("/api/v1/rallysafe/webhooks/stripe", verifyStripeWebhook, async (req, res) => {
@@ -1313,19 +1861,102 @@ app.post("/api/v1/rallysafe/webhooks/stripe", verifyStripeWebhook, async (req, r
     typeof data?.object?.metadata?.campaignId === "string"
       ? data.object.metadata.campaignId
       : undefined;
+  const fetched = campaignId && isServiceRoleConfigured()
+    ? await fetchEscrowCampaign(campaignId)
+    : { ok: true as const, campaign: null };
+  if (!fetched.ok) {
+    return res.status(503).json({
+      error: "ESCROW_CAMPAIGN_UNAVAILABLE",
+      message: "Escrow campaign was not readable.",
+      event_id: id,
+    });
+  }
   const campaign = campaignId
-    ? ESCROW_CAMPAIGNS_DB.find((c) => c.campaignId === campaignId || c.id === campaignId)
+    ? (fetched.campaign
+      ?? ESCROW_CAMPAIGNS_DB.find((c) => c.campaignId === campaignId || c.id === campaignId))
     : undefined;
 
+  const claimed = await claimStripeEvent(id);
+  if (!claimed.ok) {
+    return res.status(503).json({
+      error: "WEBHOOK_EVENT_NOT_PERSISTED",
+      message: "Stripe webhook event store was not readable.",
+      event_id: id,
+    });
+  }
+  if (claimed.replay) {
+    return res.status(200).json({
+      verified,
+      received: true,
+      event_id: id,
+      type,
+      outcome: "REPLAY_IGNORED",
+      processed_at: new Date().toISOString(),
+    });
+  }
+  if (claimed.inflight) {
+    return res.status(409).json({
+      error: "WEBHOOK_IN_FLIGHT",
+      message: "A concurrent delivery of this Stripe event is already applying.",
+      event_id: id,
+    });
+  }
+
+  const fundingEvent = type === "payment_intent.succeeded" || type === "checkout.session.completed" || type === "transfer.created";
   let eventOutcome = "PROCESSED";
+  let applied = false;
+
+  const leaseToken = claimed.leaseToken ?? "";
+  /** Retryable: release claim and return 5xx so Stripe retries. */
+  const failRetryable = async (error: string, message: string) => {
+    const released = await releaseStripeEventClaim(id, leaseToken);
+    if (!released.ok) {
+      return res.status(503).json({
+        error: "WEBHOOK_CLAIM_RELEASE_FAILED",
+        message: "Stripe webhook claim was not released.",
+        event_id: id,
+      });
+    }
+    return res.status(503).json({ error, message, event_id: id });
+  };
+  /** Terminal: mark applied without mutating escrow so Stripe does not retry. */
+  const finishTerminal = async (outcome: string, error: string, message: string) => {
+    const finished = await finishStripeEvent(id, leaseToken);
+    if (!finished.ok) {
+      return failRetryable("WEBHOOK_EVENT_NOT_PERSISTED", "Stripe webhook terminal outcome was not recorded.");
+    }
+    return res.status(200).json({
+      verified,
+      received: true,
+      event_id: id,
+      type,
+      outcome,
+      error,
+      message,
+      processed_at: new Date().toISOString(),
+    });
+  };
 
   switch (type) {
     case "payment_intent.succeeded":
       eventOutcome = "ESCROW_FUNDED_SUCCESS";
-      if (verified && campaign) {
+      if (!verified || !campaign) {
+        return failRetryable("ESCROW_CAMPAIGN_MISSING", "Webhook funding found no campaign to apply.");
+      }
+      if (!stripeAmountMatchesCampaign(type, req.body?.livemode, data?.object, campaign as EscrowCampaignRecord)) {
+        return finishTerminal("ESCROW_AMOUNT_MISMATCH", "ESCROW_AMOUNT_MISMATCH", "Webhook amount or currency does not match the campaign.");
+      }
+      if (webhookFundingAllowed(campaign.escrowStatus)) {
+        const funded = await persistEscrowWebhookApply(campaign as EscrowCampaignRecord, "FUNDED");
+        if (!funded.ok) {
+          return failRetryable("ESCROW_NOT_PERSISTED", "Webhook funding was not persisted.");
+        }
         campaign.stripeMilestoneVerified = true;
         campaign.escrowStatus = "FUNDED";
-        await persistEscrowCampaign(campaign as EscrowCampaignRecord);
+        applied = true;
+      } else {
+        eventOutcome = "ESCROW_STATE_GUARD";
+        applied = true;
       }
       console.log(
         `[Stripe Webhook] Escrow funded for PaymentIntent ${data?.object?.id || id} hmac=${verified}`
@@ -1333,13 +1964,65 @@ app.post("/api/v1/rallysafe/webhooks/stripe", verifyStripeWebhook, async (req, r
       break;
 
     case "checkout.session.completed":
-    case "transfer.created":
       eventOutcome = verified ? "MILESTONE_HMAC_VERIFIED" : "MILESTONE_HMAC_MISSING";
-      if (verified && campaign) {
+      if (!verified || !campaign) {
+        return failRetryable("ESCROW_CAMPAIGN_MISSING", "Webhook milestone found no campaign to apply.");
+      }
+      if (!stripeAmountMatchesCampaign(type, req.body?.livemode, data?.object, campaign as EscrowCampaignRecord)) {
+        return finishTerminal("ESCROW_AMOUNT_MISMATCH", "ESCROW_AMOUNT_MISMATCH", "Webhook amount or currency does not match the campaign.");
+      }
+      if (webhookFundingAllowed(campaign.escrowStatus)) {
+        const marked = await persistEscrowWebhookApply(campaign as EscrowCampaignRecord, null);
+        if (!marked.ok) {
+          return failRetryable("ESCROW_NOT_PERSISTED", "Webhook milestone was not persisted.");
+        }
         campaign.stripeMilestoneVerified = true;
-        await persistEscrowCampaign(campaign as EscrowCampaignRecord);
+        applied = true;
+      } else {
+        eventOutcome = "ESCROW_STATE_GUARD";
+        applied = true;
       }
       break;
+
+    case "transfer.created": {
+      eventOutcome = verified ? "TRANSFER_RELEASE_EVALUATED" : "TRANSFER_HMAC_MISSING";
+      if (!verified || !campaign) {
+        return failRetryable("ESCROW_CAMPAIGN_MISSING", "Webhook transfer found no campaign to apply.");
+      }
+      if (!stripeAmountMatchesCampaign(type, req.body?.livemode, data?.object, campaign as EscrowCampaignRecord)) {
+        return finishTerminal("ESCROW_AMOUNT_MISMATCH", "ESCROW_AMOUNT_MISMATCH", "Webhook amount or currency does not match the campaign.");
+      }
+      // Transfer release binds a funded campaign only. Unfunded is transient — retry.
+      if (campaign.escrowStatus !== "FUNDED") {
+        return failRetryable("ESCROW_NOT_FUNDED", "transfer.created requires a FUNDED campaign.");
+      }
+      // This HMAC-verified delivery is the milestone proof; bind portal/CSC/plane before marking it.
+      const releaseGate = canReleaseNilEscrow({
+        ...(campaign as EscrowCampaignRecord),
+        stripeMilestoneVerified: true,
+      });
+      if (!releaseGate.ok) {
+        // Transient CSC/portal blocks must stay retryable — marking applied loses the proof forever.
+        if (isTransientReleaseGateCode(releaseGate.code)) {
+          return failRetryable(
+            `TRANSFER_RELEASE_BLOCKED_${releaseGate.code}`,
+            "transfer.created release gate is temporarily blocked; Stripe should retry.",
+          );
+        }
+        return finishTerminal(
+          `TRANSFER_RELEASE_BLOCKED_${releaseGate.code}`,
+          releaseGate.code,
+          "transfer.created is bound to the RallySafe release gate and was refused.",
+        );
+      }
+      const marked = await persistEscrowWebhookApply(campaign as EscrowCampaignRecord, null);
+      if (!marked.ok) {
+        return failRetryable("ESCROW_NOT_PERSISTED", "Webhook transfer milestone was not persisted.");
+      }
+      campaign.stripeMilestoneVerified = true;
+      applied = true;
+      break;
+    }
 
     case "payout.failed":
       eventOutcome = "BANK_PAYOUT_FAILED_WARNING";
@@ -1358,6 +2041,35 @@ app.post("/api/v1/rallysafe/webhooks/stripe", verifyStripeWebhook, async (req, r
       break;
   }
 
+  if (!applied) {
+    const released = await releaseStripeEventClaim(id, leaseToken);
+    if (!released.ok) {
+      return res.status(503).json({
+        error: "WEBHOOK_CLAIM_RELEASE_FAILED",
+        message: "Stripe webhook claim was not released.",
+        event_id: id,
+      });
+    }
+    return res.status(fundingEvent ? 503 : 200).json({
+      verified,
+      received: true,
+      event_id: id,
+      type,
+      outcome: eventOutcome,
+      processed_at: new Date().toISOString(),
+    });
+  }
+
+  const recorded = await finishStripeEvent(id, leaseToken);
+  if (!recorded.ok) {
+    await releaseStripeEventClaim(id, leaseToken);
+    return res.status(503).json({
+      error: "WEBHOOK_EVENT_NOT_PERSISTED",
+      message: "Stripe webhook event was not recorded after a successful apply.",
+      event_id: id,
+    });
+  }
+
   return res.status(200).json({
     verified,
     received: true,
@@ -1368,14 +2080,49 @@ app.post("/api/v1/rallysafe/webhooks/stripe", verifyStripeWebhook, async (req, r
   });
 });
 
-app.get("/api/v1/rallysafe/escrow/audit-log", (_req, res) => {
+function stripeAmountMatchesCampaign(
+  eventType: string,
+  livemode: unknown,
+  object: {
+    amount?: unknown;
+    amount_total?: unknown;
+    amount_received?: unknown;
+    currency?: unknown;
+    payment_status?: unknown;
+    status?: unknown;
+  } | undefined,
+  campaign: EscrowCampaignRecord,
+): boolean {
+  if (typeof livemode !== "boolean") return false;
+  if (process.env.NODE_ENV === "production" && livemode !== true) return false;
+  const currency = typeof object?.currency === "string" ? object.currency.toLowerCase() : "";
+  if (currency !== "usd") return false;
+  if (eventType === "checkout.session.completed") {
+    if (object?.payment_status !== "paid") return false;
+    return Number.isInteger(object.amount_total) && object.amount_total === campaign.amountUsdCents;
+  }
+  if (eventType === "payment_intent.succeeded") {
+    if (object?.status !== undefined && object.status !== "succeeded") return false;
+    const received = object?.amount_received;
+    const amount = typeof received === "number" ? received : object?.amount;
+    return Number.isInteger(amount) && amount === campaign.amountUsdCents;
+  }
+  return Number.isInteger(object?.amount) && object?.amount === campaign.amountUsdCents;
+}
+
+app.get("/api/v1/rallysafe/escrow/audit-log", async (req, res) => {
+  const caller = req as import("./src/serverSecurity").AuthenticatedApiRequest;
+  if (!isServiceRoleConfigured()) {
+    return res.status(503).json({
+      error: "ESCROW_AUDIT_UNAVAILABLE",
+      message: "Escrow audit is read from Postgres. The in-memory campaign list is not the audit log.",
+    });
+  }
+  const rows = await listEscrowAudit(caller.gatewaySchoolId ?? null);
   return res.json({
-    total_campaigns: ESCROW_CAMPAIGNS_DB.length,
-    campaigns: ESCROW_CAMPAIGNS_DB.map(({ stripeClientSecret, ...rest }) => ({
-      ...rest,
-      // Never echo live client secrets in list endpoints
-      stripeClientSecret: stripeClientSecret ? "[redacted]" : undefined,
-    })),
+    total: rows.length,
+    source: "postgres",
+    audit: rows,
   });
 });
 
@@ -1462,59 +2209,151 @@ async function startServer() {
   const wss = new WebSocketServer({ noServer: true });
 
   server.on("upgrade", (request, socket, head) => {
-    const url = request.url || "";
-    if (!url.startsWith("/api/v1/bioscan/stream")) {
-      socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
-      socket.destroy();
-      return;
-    }
+    void (async () => {
+      const url = request.url || "";
+      if (ACTIVE_WS_CLIENTS.size + PENDING_WS_UPGRADES >= 200) {
+        socket.write("HTTP/1.1 503 Service Unavailable\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      PENDING_WS_UPGRADES += 1;
+      let upgraded = false;
+      try {
+      if (!url.startsWith("/api/v1/bioscan/stream")) {
+        socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+        socket.destroy();
+        return;
+      }
 
-    // Optional token on WS: ?token= or Sec-WebSocket-Protocol
-    const configured = process.env.API_ACCESS_TOKEN?.trim();
-    if (configured) {
       const requestUrl = new URL(url, "http://localhost");
-      const token =
-        requestUrl.searchParams.get("token") ||
-        String(request.headers["sec-websocket-protocol"] || "")
-          .split(",")
-          .map((s) => s.trim())
-          .find(Boolean) ||
-        "";
-      if (!token || !safeEqual(token, configured)) {
+      const protocolToken = String(request.headers["sec-websocket-protocol"] || "")
+        .split(",")
+        .map((part) => part.trim())
+        .find(Boolean) || "";
+      const queryToken = requestUrl.searchParams.get("jwt") || requestUrl.searchParams.get("access_token") || "";
+      const isProd = process.env.NODE_ENV === "production";
+
+      if (queryToken || !protocolToken) {
         socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
         socket.destroy();
         return;
       }
-    } else if (IS_PROD) {
-      socket.write("HTTP/1.1 503 Service Unavailable\r\n\r\n");
-      socket.destroy();
-      return;
-    }
 
-    wss.handleUpgrade(request, socket, head, (ws) => {
-      wss.emit("connection", ws, request);
+      const verified = await Promise.race([
+        verifySupabaseAccessToken(protocolToken),
+        new Promise<{ ok: false; reason: "invalid" }>((resolve) => {
+          setTimeout(() => resolve({ ok: false, reason: "invalid" }), 4000);
+        }),
+      ]);
+      const athleteId = requestUrl.pathname.split("/").filter(Boolean).at(-1) ?? "";
+      const decision = authorizeBioscanUpgrade({
+        pathname: requestUrl.pathname,
+        protocolToken,
+        queryToken,
+        role: verified.ok ? verified.gatewayRole : null,
+        userId: verified.ok ? verified.userId : null,
+        schoolId: verified.ok ? verified.schoolId : null,
+        athleteSchoolId: await athleteSchoolIdFor(athleteId),
+        verified: verified.ok === true,
+      });
+      if (!decision.ok) {
+        socket.write(verified.ok === false && verified.reason === "unconfigured" && isProd
+          ? "HTTP/1.1 503 Service Unavailable\r\n\r\n"
+          : `HTTP/1.1 ${decision.status === 403 ? "403 Forbidden" : "401 Unauthorized"}\r\n\r\n`);
+        socket.destroy();
+        return;
+      }
+
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        wss.emit("connection", ws, request);
+      });
+      upgraded = true;
+      } finally {
+        if (!upgraded) PENDING_WS_UPGRADES = Math.max(0, PENDING_WS_UPGRADES - 1);
+      }
+    })().catch(() => {
+      socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+      socket.destroy();
     });
   });
 
   wss.on("connection", (ws, request) => {
-    ACTIVE_WS_CLIENTS.add(ws);
-    console.log(`[BioScan WebSocket] Client connected on ${request.url}`);
+    void (async () => {
+      const requestUrl = new URL(request.url || "", "http://localhost");
+      const protocolToken = String(request.headers["sec-websocket-protocol"] || "")
+        .split(",")
+        .map((part) => part.trim())
+        .find(Boolean) || "";
+      const verified = await Promise.race([
+        verifySupabaseAccessToken(protocolToken),
+        new Promise<{ ok: false; reason: "invalid" }>((resolve) => {
+          setTimeout(() => resolve({ ok: false, reason: "invalid" }), 4000);
+        }),
+      ]);
+      PENDING_WS_UPGRADES = Math.max(0, PENDING_WS_UPGRADES - 1);
+      if (!verified.ok || ACTIVE_WS_CLIENTS.size >= 200) {
+        ws.close();
+        return;
+      }
+      const role = parseGatewayStaffRole(verified.gatewayRole);
+      if (!role) {
+        ws.close();
+        return;
+      }
+      const subscribedAthleteId = requestUrl.pathname.split("/").filter(Boolean).at(-1) ?? "";
+      if (role === "ATHLETE_RECRUIT" && verified.schoolId) {
+        void rememberAthleteSchool(verified.userId, verified.schoolId);
+      }
+      ACTIVE_WS_CLIENTS.set(ws, {
+        ws,
+        userId: verified.userId,
+        role,
+        schoolId: verified.schoolId,
+        subscribedAthleteId,
+      });
+      console.log(`[BioScan WebSocket] Client connected on ${bioscanUpgradeLogPath(request.url || "")}`);
 
-    ws.send(
-      JSON.stringify({
-        event: "TELEMETRY_UPDATE",
-        data: {
-          athleteId: "bio-1",
-          currentSpeedMph: 22.8,
-          cumulativeLoad: 512.0,
-          isFatigued: true,
-        },
-      })
-    );
+      const athleteSchoolId = await athleteSchoolIdFor(subscribedAthleteId);
+      if (
+        telemetryRecipientAllowed(
+          {
+            role,
+            userId: verified.userId,
+            schoolId: verified.schoolId,
+            subscribedAthleteId,
+          },
+          subscribedAthleteId,
+          athleteSchoolId,
+        )
+      ) {
+        const snapshot = BIOSCAN_TELEMETRY_DB[subscribedAthleteId];
+        if (snapshot) {
+          ws.send(
+            JSON.stringify({
+              event: "TELEMETRY_UPDATE",
+              data: {
+                athleteId: subscribedAthleteId,
+                currentSpeedMph: snapshot.max_velocity_mph,
+                cumulativeLoad: snapshot.player_load_total,
+                isFatigued: snapshot.player_load_total > 500,
+              },
+            }),
+          );
+        }
+      }
 
-    ws.on("close", () => {
-      ACTIVE_WS_CLIENTS.delete(ws);
-      console.log("[BioScan WebSocket] Client disconnected");
+      ws.on("message", () => {
+        if (!bioscanSocketLimit(verified.userId)) {
+          ws.close();
+        }
+      });
+
+      ws.on("close", () => {
+        ACTIVE_WS_CLIENTS.delete(ws);
+        console.log("[BioScan WebSocket] Client disconnected");
+      });
+    })().catch(() => {
+      ws.close();
     });
   });
 
@@ -1540,7 +2379,11 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error("Fatal server startup error:", err);
-  process.exit(1);
-});
+export { app };
+
+if (process.env.GRIDIRON_NO_LISTEN !== "1") {
+  startServer().catch((err) => {
+    console.error("Fatal server startup error:", err);
+    process.exit(1);
+  });
+}

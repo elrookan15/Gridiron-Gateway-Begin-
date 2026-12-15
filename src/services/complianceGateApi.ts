@@ -1,4 +1,5 @@
 import type { ComplianceEvaluation, ComplianceGateDispatchRequest } from "../types";
+import { spaApiAuthHeaders } from "../lib/spaApiAuth";
 
 const LEDGER_FAILURE: ComplianceEvaluation = {
   isCleared: false,
@@ -17,7 +18,7 @@ export async function dispatchComplianceGate(
   try {
     const response = await fetch("/api/v1/compliance/messaging-clearance", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: await spaApiAuthHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify(request),
     });
 

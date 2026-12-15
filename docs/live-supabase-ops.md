@@ -53,6 +53,14 @@ Anon REST should return rows for:
 
 Null `email` → UI shows **Contact not verified** (do not invent addresses).
 
+## Express consent and athlete school bindings
+
+Apply `20261215030000_parent_consent_attestations.sql` before deploying the Express build that persists parent consent, athlete school bindings, trusted directory locks, escrow audit rows, Stripe event ids, and laser athlete bindings. That migration is not applied by merging the pull request.
+
+Production `POST /api/v1/compliance/parent-consent` returns 503 when the attestation upsert or the athlete school binding fails, including when those tables are absent. CSV import returns 503 when the trusted-lock table cannot be read. Escrow create, release, and webhook funding return 503 when the campaign, audit, or event row cannot be persisted. Deploying first leaves those writes unavailable until an operator applies the migration.
+
+Live tenant checks read `app_metadata.school_id` only. The value must be a non-empty string. Bare CFBD digits and `cfbd-<digits>` compare as the same school. Any other string is an exact tenant id. `user_metadata` is not an authorization source.
+
 ## Residual debt
 
 - Dossier still may join `schools_mvp_archive` / UUID paths.

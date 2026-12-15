@@ -1,5 +1,6 @@
 // src/components/SchoolsCsvImporter.tsx
 import React, { useState } from "react";
+import { spaApiAuthHeaders } from "../lib/spaApiAuth";
 
 type ImportStatus = "IDLE" | "PROCESSING" | "SUCCESS" | "ERROR";
 
@@ -39,7 +40,7 @@ export const SchoolsCsvImporter: React.FC = () => {
       setLog("Uploading to /api/v1/admin/import-schools-csv...");
       const response = await fetch("/api/v1/admin/import-schools-csv", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: await spaApiAuthHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({ csvText }),
       });
 

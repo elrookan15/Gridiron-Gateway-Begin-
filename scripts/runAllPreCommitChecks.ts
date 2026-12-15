@@ -59,8 +59,8 @@ try {
   execSync("npx tsx scripts/federov/runFederovKernelTests.ts", { stdio: "inherit" });
   console.log("");
 
-  console.log("1️⃣4️⃣ Executing Stripe Webhook Secret Fail-Closed Gate...");
-  execSync("npx tsx src/stripeWebhookSecretTestSuite.ts", { stdio: "inherit" });
+  console.log("1️⃣4️⃣ Executing Stripe Webhook Secret and Postgres Handler Gate...");
+  execSync("npm run test:stripe-webhook", { stdio: "inherit" });
   console.log("");
 
   console.log("1️⃣5️⃣ Executing schema.sql Schools DDL Integrity Gate...");
@@ -81,6 +81,10 @@ try {
 
   console.log("1️⃣7️⃣ Executing No Retired Host Pin Gate...");
   execSync("npx tsx src/noHostPinTestSuite.ts", { stdio: "inherit" });
+  console.log("");
+
+  console.log("1️⃣8️⃣ Executing SPA Express JWT and route authorization gate...");
+  execSync("npm run test:spa-express-auth", { stdio: "inherit" });
   console.log("");
 
   console.log("⚡ ==================================================");

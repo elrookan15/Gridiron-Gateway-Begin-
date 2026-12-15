@@ -24,7 +24,7 @@
     "test:telemetry-rbac": "tsx src/telemetryRbacTestSuite.ts",
     "test:nil-valuation": "tsx src/nilValuationTestSuite.ts",
     "test:ncaa-clearance": "tsx src/ncaaClearanceTestSuite.ts",
-    "test:stripe-webhook": "tsx src/stripeWebhookSecretTestSuite.ts",
+    "test:stripe-webhook": "tsx src/stripeWebhookSecretTestSuite.ts && tsx src/stripeWebhookPostgresTestSuite.ts",
     "test:schema-sql": "tsx src/schemaSqlIntegrityTestSuite.ts",
     "test:ci-orphans": "tsx src/ciOrphanSuiteTest.ts",
     "test:chrome-smoke": "tsx scripts/chromeSmoke.ts",
@@ -39,6 +39,7 @@
     "ingest:monthly": "tsx scripts/ingestion/runMonthlyPipeline.ts",
     "ops:stamp-coach-claims": "tsx scripts/ops/stampCoachClaims.ts",
     "test:demo-mode": "VITE_DEMO_MODE=true tsx src/demoModeTestSuite.ts",
+    "test:spa-express-auth": "tsx src/spaExpressAuthTestSuite.ts && tsx src/spaExpressAuthzTestSuite.ts && tsx src/spaExpressBehaviorTestSuite.ts",
     "ops:create-test-users": "tsx scripts/ops/createTestUsers.ts"
   },
   "dependencies": {

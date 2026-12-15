@@ -25,6 +25,8 @@ export interface LaserCombineRecord {
   broadJumpInches: number;
   badge: string;
   timestamp: string;
+  athleteId?: string;
+  schoolId?: string;
 }
 
 export async function persistBioscanTelemetry(
@@ -101,6 +103,8 @@ export async function persistLaserCombineEntry(
       broad_jump_inches: row.broadJumpInches,
       badge: row.badge,
       recorded_at: row.timestamp,
+      athlete_id: row.athleteId ?? null,
+      school_id: row.schoolId ?? null,
     },
     { onConflict: "id" },
   );
@@ -116,7 +120,7 @@ export async function listLaserCombineEntries(limit = 100): Promise<LaserCombine
   const { data, error } = await client
     .from("combine_laser_entries")
     .select(
-      "id, athlete_name, combine_event_name, laser_forty_time, laser_shuttle_time, laser_three_cone_time, vertical_jump_inches, broad_jump_inches, badge, recorded_at",
+      "id, athlete_name, combine_event_name, laser_forty_time, laser_shuttle_time, laser_three_cone_time, vertical_jump_inches, broad_jump_inches, badge, recorded_at, athlete_id, school_id",
     )
     .order("recorded_at", { ascending: false })
     .limit(limit);
@@ -134,5 +138,7 @@ export async function listLaserCombineEntries(limit = 100): Promise<LaserCombine
     broadJumpInches: Number(row.broad_jump_inches) || 0,
     badge: String(row.badge),
     timestamp: String(row.recorded_at),
+    athleteId: typeof row.athlete_id === "string" ? row.athlete_id : undefined,
+    schoolId: typeof row.school_id === "string" ? row.school_id : undefined,
   }));
 }

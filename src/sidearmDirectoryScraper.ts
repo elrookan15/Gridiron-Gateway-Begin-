@@ -7,6 +7,7 @@ import fs from "fs";
 import path from "path";
 import type { DatabaseCoach } from "./types";
 import { sleep, slugify, writeJsonArtifact } from "./ingestionUtils";
+import { isSidearmDirectoryUrl } from "./apiAuthorization";
 
 export interface SidearmSeedProgram {
   programId: string;
@@ -42,12 +43,17 @@ export const scrapeSidearmDirectory = async (
   schoolId: string,
   directoryUrl: string
 ): Promise<DatabaseCoach[]> => {
+  if (!isSidearmDirectoryUrl(directoryUrl)) {
+    throw new Error("SIDEARM_URL_REJECTED");
+  }
+
   console.log(`[Sidearm Scraper] Targeting directory for ${schoolId} at ${directoryUrl}`);
 
   try {
     // Note: In production, ensure compliance with the target site's robots.txt
     // and utilize rate limiting/user-agent rotation to avoid IP bans.
     const response = await fetch(directoryUrl, {
+      redirect: "error",
       headers: {
         Accept: "text/html,application/xhtml+xml",
         "User-Agent": "GridironGateway-IndexBot/1.0",

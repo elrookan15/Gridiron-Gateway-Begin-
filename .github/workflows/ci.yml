@@ -89,6 +89,9 @@ jobs:
       - name: No Retired Host Pin Gate
         run: npm run test:no-host-pin
 
+      - name: SPA to Express User JWT Gate
+        run: npm run test:spa-express-auth
+
       - name: Production Bundle Verification
         run: npm run build
 

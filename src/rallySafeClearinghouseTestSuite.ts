@@ -1,4 +1,4 @@
-import { canReleaseNilEscrow } from "./lib/rallySafeReleaseGate";
+import { canReleaseNilEscrow, isTransientReleaseGateCode } from "./lib/rallySafeReleaseGate";
 import type { RallySafeReleaseSnapshot } from "./types";
 
 function runRallySafeClearinghouseTestSuite() {
@@ -53,6 +53,12 @@ function runRallySafeClearinghouseTestSuite() {
     canReleaseNilEscrow({ ...cleared, regulatoryPlane: "INSTITUTIONAL_CAPS" }).ok === false,
     "CapGM / CAPS plane cannot release via RallySafe NIL Go",
   );
+
+  assert(isTransientReleaseGateCode("TRANSFER_PORTAL_LOCK"), "portal lock is a transient webhook gate");
+  assert(isTransientReleaseGateCode("CSC_PENDING"), "CSC pending is a transient webhook gate");
+  assert(isTransientReleaseGateCode("CSC_FLAGGED"), "CSC flagged is a transient webhook gate");
+  assert(!isTransientReleaseGateCode("WRONG_REGULATORY_PLANE"), "wrong plane stays a terminal webhook gate");
+  assert(!isTransientReleaseGateCode("ALREADY_RELEASED"), "already released stays a terminal webhook gate");
 
   console.log("==================================================");
   console.log(`RESULTS: ${passedTests} PASSED, ${failedTests} FAILED`);
