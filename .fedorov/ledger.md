@@ -25,6 +25,7 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 | 2026-12-15 | Webhook claim, escrow audit, CSV artifact, and consent binding failed open | security | integration | Active |
 | 2026-12-15 | Webhook success recorded unapplied Stripe events and consent revoke crossed schools | security | integration | Active |
 | 2026-12-15 | Claim without lease, Date.now campaign ids, and fixture-dead messaging | security | integration | Active |
+| 2026-12-15 | Schools locks ignored, FBS-only periods, unbound transfer.created | security | integration | Active |
 
 ## Entries
 
@@ -297,3 +298,18 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Recurrence Count: 1
 - Status: Active
 - Audit: 2026-12-15, Jonathan, NACHO round-8. Do not merge. Do not apply live.
+
+## [2026-12-15] Schools locks ignored, FBS-only periods, unbound transfer.created
+
+- Category: security
+- Persona: integration
+- File(s): `src/apiAuthorization.ts`, `src/lib/directoryPersist.ts`, `src/complianceEngine.ts`, `server.ts`, `src/stripeWebhookPostgresTestSuite.ts`, `src/spaExpressAuthzTestSuite.ts`
+- Root Cause: Schools-table lock backfill wrote `data_source=schools` but CSV import only trusted `cfbd`/`sidearm_scrape`. Recruiting periods covered FBS only through 2026-12-20. `fetchSchoolDivision` dropped DII/DIII/JUCO/PREP. `transfer.created` shared the milestone path without the RallySafe release gate. Amount mismatches returned 409 (Stripe-retryable). Same-ms consent revoke lost to array order. The local REST adapter ran as the superuser and ignored role grants.
+- Patch: Shared `isTrustedDirectoryLockSource` includes `schools`. Period seeds cover FBS/FCS/DII/DIII/NAIA/JUCO contact and post-window dead periods. Division mapping uses `tierToCollegeDivision`. `transfer.created` binds `canReleaseNilEscrow`. Terminal declines mark applied and return 200; retryable failures release and return 503. Consent same-ms tie-break prefers revoke. Adapter `SET LOCAL ROLE` from the apikey.
+- Red Test: Round-8 head `a0898cf` ignored schools locks, had FBS-only periods ending 2026-12-20, and treated amount mismatch as 409. Those are source observations.
+- Green Test: `npx tsc --noEmit`, `npm run test:stripe-webhook`, `npm run test:spa-express-auth`, and `npm run test:pre-commit` passed.
+- Regression Guard: `test:stripe-webhook` and `test:spa-express-auth` inside `test:pre-commit`.
+- Residual Risk: Hosted PostgREST grant fidelity, live Stripe terminal classification, live transfer portal rows, and live migration apply remain UNVERIFIED. Do not merge.
+- Recurrence Count: 1
+- Status: Active
+- Audit: 2026-12-15, Jonathan, NACHO round-9. Do not merge. Do not apply live.

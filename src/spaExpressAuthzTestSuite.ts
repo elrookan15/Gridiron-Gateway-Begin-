@@ -787,7 +787,82 @@ async function main(): Promise<void> {
     "tenant CSV import rejects foreign and trusted rows",
     csvImportDecision([{ id: "csv-juco-other" }], [{ schoolId: "csv-juco-other" }], [], "cfbd-1", false).error === "TENANT_MISMATCH" &&
       csvImportDecision([{ id: "cfbd-1" }], [{ schoolId: "cfbd-1" }], [{ id: "cfbd-1", dataSource: "cfbd" }], "cfbd-1", false).error === "TRUSTED_DIRECTORY_LOCKED" &&
+      csvImportDecision([{ id: "cfbd-1" }], [{ schoolId: "cfbd-1" }], [{ id: "cfbd-1", dataSource: "schools" }], "cfbd-1", false).error === "TRUSTED_DIRECTORY_LOCKED" &&
       csvImportDecision([{ id: "cfbd-1" }], [{ schoolId: "cfbd-1" }], [], "cfbd-1", false).ok,
+  );
+  check(
+    "schools-fallback locks are trusted against CSV overwrite",
+    csvImportDecision([{ id: "school-seed-1" }], [{ schoolId: "school-seed-1" }], [{ id: "school-seed-1", dataSource: "schools" }], null, true).error === "TRUSTED_DIRECTORY_LOCKED",
+  );
+  const tiedRevoke = messagingFactsFromServer(
+    [
+      {
+        athleteId: "athlete-1",
+        minorSafetyStatus: "VERIFIED",
+        athleteAge: 16,
+        schoolId: "cfbd-1",
+        consentScope: ["Messaging Consent"],
+        timestamp: "2026-12-05T00:00:00.000Z",
+      },
+      {
+        athleteId: "athlete-1",
+        minorSafetyStatus: "VERIFIED",
+        athleteAge: 16,
+        schoolId: "cfbd-1",
+        consentScope: ["Messaging Consent"],
+        timestamp: "2026-12-05T00:00:00.000Z",
+        revokedAt: "2026-12-05T00:00:00.000Z",
+      },
+    ],
+    "athlete-1",
+    { schoolId: "cfbd-1" },
+  );
+  check("consent same-ms revoke wins the tie-break", tiedRevoke.hasParentalConsent === false);
+  const fcsOfficer = evaluateComplianceGate({
+    coach_id: "officer-fcs",
+    recruit_id: "athlete-fcs",
+    contact_method: "electronic",
+    override_timestamp: "2026-12-10T12:00:00.000Z",
+    writeAuditLog: false,
+    verifiedActor: {
+      coachId: "officer-fcs",
+      recruitId: "athlete-fcs",
+      division: "FCS",
+      classYear: "unverified",
+    },
+  });
+  const unknownDivision = evaluateComplianceGate({
+    coach_id: "officer-unknown",
+    recruit_id: "athlete-unknown",
+    contact_method: "electronic",
+    override_timestamp: "2026-12-10T12:00:00.000Z",
+    writeAuditLog: false,
+    verifiedActor: {
+      coachId: "officer-unknown",
+      recruitId: "athlete-unknown",
+      division: "XFL",
+      classYear: "unverified",
+    },
+  });
+  const afterContactWindow = evaluateComplianceGate({
+    coach_id: "officer-real-user",
+    recruit_id: "athlete-real-user",
+    contact_method: "electronic",
+    override_timestamp: "2026-12-22T12:00:00.000Z",
+    writeAuditLog: false,
+    verifiedActor: {
+      coachId: "officer-real-user",
+      recruitId: "athlete-real-user",
+      division: "FBS",
+      classYear: "unverified",
+    },
+  });
+  check(
+    "officer actor periods cover FCS and fail closed for unknown or post-contact dates",
+    fcsOfficer.decision === "allowed" &&
+      unknownDivision.decision === "error" &&
+      afterContactWindow.decision === "blocked",
+    `${fcsOfficer.decision}/${unknownDivision.decision}/${afterContactWindow.decision}`,
   );
 
   const snapshot = directorySnapshotForTenant(

@@ -1907,7 +1907,8 @@ app.post("/api/v1/rallysafe/webhooks/stripe", verifyStripeWebhook, async (req, r
   let applied = false;
 
   const leaseToken = claimed.leaseToken ?? "";
-  const failApply = async (status: number, error: string, message: string) => {
+  /** Retryable: release claim and return 5xx so Stripe retries. */
+  const failRetryable = async (error: string, message: string) => {
     const released = await releaseStripeEventClaim(id, leaseToken);
     if (!released.ok) {
       return res.status(503).json({
@@ -1916,22 +1917,39 @@ app.post("/api/v1/rallysafe/webhooks/stripe", verifyStripeWebhook, async (req, r
         event_id: id,
       });
     }
-    return res.status(status).json({ error, message, event_id: id });
+    return res.status(503).json({ error, message, event_id: id });
+  };
+  /** Terminal: mark applied without mutating escrow so Stripe does not retry. */
+  const finishTerminal = async (outcome: string, error: string, message: string) => {
+    const finished = await finishStripeEvent(id, leaseToken);
+    if (!finished.ok) {
+      return failRetryable("WEBHOOK_EVENT_NOT_PERSISTED", "Stripe webhook terminal outcome was not recorded.");
+    }
+    return res.status(200).json({
+      verified,
+      received: true,
+      event_id: id,
+      type,
+      outcome,
+      error,
+      message,
+      processed_at: new Date().toISOString(),
+    });
   };
 
   switch (type) {
     case "payment_intent.succeeded":
       eventOutcome = "ESCROW_FUNDED_SUCCESS";
       if (!verified || !campaign) {
-        return failApply(503, "ESCROW_CAMPAIGN_MISSING", "Webhook funding found no campaign to apply.");
+        return failRetryable("ESCROW_CAMPAIGN_MISSING", "Webhook funding found no campaign to apply.");
       }
       if (!stripeAmountMatchesCampaign(type, req.body?.livemode, data?.object, campaign as EscrowCampaignRecord)) {
-        return failApply(409, "ESCROW_AMOUNT_MISMATCH", "Webhook amount or currency does not match the campaign.");
+        return finishTerminal("ESCROW_AMOUNT_MISMATCH", "ESCROW_AMOUNT_MISMATCH", "Webhook amount or currency does not match the campaign.");
       }
       if (webhookFundingAllowed(campaign.escrowStatus)) {
         const funded = await persistEscrowWebhookApply(campaign as EscrowCampaignRecord, "FUNDED");
         if (!funded.ok) {
-          return failApply(503, "ESCROW_NOT_PERSISTED", "Webhook funding was not persisted.");
+          return failRetryable("ESCROW_NOT_PERSISTED", "Webhook funding was not persisted.");
         }
         campaign.stripeMilestoneVerified = true;
         campaign.escrowStatus = "FUNDED";
@@ -1946,18 +1964,17 @@ app.post("/api/v1/rallysafe/webhooks/stripe", verifyStripeWebhook, async (req, r
       break;
 
     case "checkout.session.completed":
-    case "transfer.created":
       eventOutcome = verified ? "MILESTONE_HMAC_VERIFIED" : "MILESTONE_HMAC_MISSING";
       if (!verified || !campaign) {
-        return failApply(503, "ESCROW_CAMPAIGN_MISSING", "Webhook milestone found no campaign to apply.");
+        return failRetryable("ESCROW_CAMPAIGN_MISSING", "Webhook milestone found no campaign to apply.");
       }
       if (!stripeAmountMatchesCampaign(type, req.body?.livemode, data?.object, campaign as EscrowCampaignRecord)) {
-        return failApply(409, "ESCROW_AMOUNT_MISMATCH", "Webhook amount or currency does not match the campaign.");
+        return finishTerminal("ESCROW_AMOUNT_MISMATCH", "ESCROW_AMOUNT_MISMATCH", "Webhook amount or currency does not match the campaign.");
       }
       if (webhookFundingAllowed(campaign.escrowStatus)) {
         const marked = await persistEscrowWebhookApply(campaign as EscrowCampaignRecord, null);
         if (!marked.ok) {
-          return failApply(503, "ESCROW_NOT_PERSISTED", "Webhook milestone was not persisted.");
+          return failRetryable("ESCROW_NOT_PERSISTED", "Webhook milestone was not persisted.");
         }
         campaign.stripeMilestoneVerified = true;
         applied = true;
@@ -1966,6 +1983,40 @@ app.post("/api/v1/rallysafe/webhooks/stripe", verifyStripeWebhook, async (req, r
         applied = true;
       }
       break;
+
+    case "transfer.created": {
+      eventOutcome = verified ? "TRANSFER_RELEASE_EVALUATED" : "TRANSFER_HMAC_MISSING";
+      if (!verified || !campaign) {
+        return failRetryable("ESCROW_CAMPAIGN_MISSING", "Webhook transfer found no campaign to apply.");
+      }
+      if (!stripeAmountMatchesCampaign(type, req.body?.livemode, data?.object, campaign as EscrowCampaignRecord)) {
+        return finishTerminal("ESCROW_AMOUNT_MISMATCH", "ESCROW_AMOUNT_MISMATCH", "Webhook amount or currency does not match the campaign.");
+      }
+      // This HMAC-verified delivery is the milestone proof; bind portal/CSC/plane before marking it.
+      const releaseGate = canReleaseNilEscrow({
+        ...(campaign as EscrowCampaignRecord),
+        stripeMilestoneVerified: true,
+      });
+      if (!releaseGate.ok) {
+        return finishTerminal(
+          `TRANSFER_RELEASE_BLOCKED_${releaseGate.code}`,
+          releaseGate.code,
+          "transfer.created is bound to the RallySafe release gate and was refused.",
+        );
+      }
+      if (!webhookFundingAllowed(campaign.escrowStatus) && campaign.escrowStatus !== "FUNDED") {
+        eventOutcome = "ESCROW_STATE_GUARD";
+        applied = true;
+        break;
+      }
+      const marked = await persistEscrowWebhookApply(campaign as EscrowCampaignRecord, null);
+      if (!marked.ok) {
+        return failRetryable("ESCROW_NOT_PERSISTED", "Webhook transfer milestone was not persisted.");
+      }
+      campaign.stripeMilestoneVerified = true;
+      applied = true;
+      break;
+    }
 
     case "payout.failed":
       eventOutcome = "BANK_PAYOUT_FAILED_WARNING";

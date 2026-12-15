@@ -90,6 +90,28 @@ function filterSql(params: URLSearchParams): string {
   return clauses.length > 0 ? ` WHERE ${clauses.join(" AND ")}` : "";
 }
 
+function roleFromHeaders(headers: http.IncomingHttpHeaders): "service_role" | "authenticated" | "anon" {
+  const apiKey = String(headers.apikey ?? headers.authorization?.replace(/^Bearer\s+/i, "") ?? "");
+  if (apiKey.includes("service-role") || apiKey === "service-role-test-key") return "service_role";
+  if (apiKey.includes("anon") || apiKey === "anon-test-key") return "anon";
+  return "authenticated";
+}
+
+function runAsRole(
+  psql: string,
+  port: string,
+  database: string,
+  role: "service_role" | "authenticated" | "anon",
+  sqlText: string,
+): { status: number; output: string } {
+  return runPsql(
+    psql,
+    port,
+    database,
+    `BEGIN;\nSET LOCAL ROLE ${role};\n${sqlText}\nCOMMIT;`,
+  );
+}
+
 function startRest(psql: string, port: string, database: string): Promise<http.Server> {
   const server = http.createServer((req, res) => {
     const chunks: Buffer[] = [];
@@ -101,6 +123,7 @@ function startRest(psql: string, port: string, database: string): Promise<http.S
         const bodyText = Buffer.concat(chunks).toString("utf8");
         const prefer = String(req.headers.prefer ?? "");
         const accept = String(req.headers.accept ?? "");
+        const role = roleFromHeaders(req.headers);
         if (req.method === "GET") {
           const select = url.searchParams.get("select") ?? "*";
           const columns = select === "*" ? "*" : select.split(",").map((column) => ident(column.trim())).join(", ");
@@ -115,10 +138,11 @@ function startRest(psql: string, port: string, database: string): Promise<http.S
           const rangeMatch = /^(\d+)-(\d+)$/.exec(range);
           const offset = rangeMatch ? Number(rangeMatch[1]) : Number(url.searchParams.get("offset") ?? "0");
           const limit = rangeMatch ? Number(rangeMatch[2]) - offset + 1 : Number(url.searchParams.get("limit") ?? "1000");
-          const queried = runPsql(
+          const queried = runAsRole(
             psql,
             port,
             database,
+            role,
             `SELECT COALESCE(json_agg(row_to_json(q)), '[]'::json) FROM (
                SELECT ${columns} FROM public.${table}${filterSql(url.searchParams)}${orderSql}
                OFFSET ${offset} LIMIT ${limit}
@@ -147,10 +171,11 @@ function startRest(psql: string, port: string, database: string): Promise<http.S
         if (req.method === "POST") {
           const payload = JSON.parse(bodyText || "{}") as Record<string, unknown>;
           const columns = Object.keys(payload).map(ident);
-          const inserted = runPsql(
+          const inserted = runAsRole(
             psql,
             port,
             database,
+            role,
             `INSERT INTO public.${table} (${columns.join(", ")}) VALUES (${columns.map((column) => sqlLiteral(payload[column])).join(", ")});`,
           );
           if (inserted.status !== 0) {
@@ -170,10 +195,11 @@ function startRest(psql: string, port: string, database: string): Promise<http.S
           const statement = req.method === "PATCH"
             ? `UPDATE public.${table} SET ${assignments.join(", ")}${filterSql(url.searchParams)}`
             : `DELETE FROM public.${table}${filterSql(url.searchParams)}`;
-          const mutated = runPsql(
+          const mutated = runAsRole(
             psql,
             port,
             database,
+            role,
             returning
               ? `WITH changed AS (${statement} RETURNING *) SELECT COALESCE(json_agg(row_to_json(changed)), '[]'::json) FROM changed;`
               : `${statement};`,
@@ -238,7 +264,11 @@ async function main(): Promise<void> {
       "gg_webhook",
       `DO $$ BEGIN CREATE ROLE anon NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
        DO $$ BEGIN CREATE ROLE authenticated NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-       DO $$ BEGIN CREATE ROLE service_role NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;`,
+       DO $$ BEGIN CREATE ROLE service_role NOLOGIN BYPASSRLS; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+       GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+       GRANT service_role TO CURRENT_USER;
+       GRANT anon TO CURRENT_USER;
+       GRANT authenticated TO CURRENT_USER;`,
     );
     check("webhook roles created", roles.status === 0, roles.output);
 
@@ -329,8 +359,13 @@ async function main(): Promise<void> {
       data: { object: { metadata: { campaignId: "cmp-mismatch" }, amount_received: 1, amount: 250000, currency: "usd", status: "succeeded" } },
     });
     const mismatchRow = runPsql(psql, port, "gg_webhook", "SELECT escrow_status FROM public.rallysafe_escrow_campaigns WHERE campaign_id = 'cmp-mismatch';");
-    const mismatchEvent = runPsql(psql, port, "gg_webhook", "SELECT count(*) FROM public.rallysafe_stripe_events WHERE event_id = 'evt-handler-mismatch';");
-    check("handler amount_received mismatch does not fund and releases the claim", mismatch.status === 409 && mismatchRow.output.trim() === "AWAITING_FUNDING" && mismatchEvent.output.trim() === "0", `${mismatch.status} ${mismatchRow.output.trim()} ${mismatchEvent.output.trim()}`);
+    const mismatchEvent = runPsql(psql, port, "gg_webhook", "SELECT apply_status FROM public.rallysafe_stripe_events WHERE event_id = 'evt-handler-mismatch';");
+    const mismatchBody = await mismatch.json() as { outcome?: string };
+    check(
+      "handler amount_received mismatch is terminal and does not fund",
+      mismatch.status === 200 && mismatchBody.outcome === "ESCROW_AMOUNT_MISMATCH" && mismatchRow.output.trim() === "AWAITING_FUNDING" && mismatchEvent.output.trim() === "applied",
+      `${mismatch.status} ${mismatchBody.outcome ?? ""} ${mismatchRow.output.trim()} ${mismatchEvent.output.trim()}`,
+    );
 
     const checkout = await postEvent({
       id: "evt-handler-checkout",
@@ -338,7 +373,45 @@ async function main(): Promise<void> {
       livemode: false,
       data: { object: { metadata: { campaignId: "cmp-mismatch" }, amount_total: 250000, currency: "usd", payment_status: "unpaid" } },
     });
-    check("handler rejects an unpaid checkout session", checkout.status === 409, String(checkout.status));
+    const checkoutBody = await checkout.json() as { outcome?: string };
+    check("handler rejects an unpaid checkout session as terminal", checkout.status === 200 && checkoutBody.outcome === "ESCROW_AMOUNT_MISMATCH", `${checkout.status} ${checkoutBody.outcome ?? ""}`);
+
+    runPsql(
+      psql,
+      port,
+      "gg_webhook",
+      "UPDATE public.rallysafe_escrow_campaigns SET athlete_in_transfer_portal = TRUE, escrow_status = 'FUNDED', clearinghouse_status = 'CLEARED', stripe_milestone_verified = FALSE, regulatory_plane = 'THIRD_PARTY_NIL_GO' WHERE campaign_id = 'cmp-mismatch';",
+    );
+    const transferPortal = await postEvent({
+      id: "evt-handler-transfer-portal",
+      type: "transfer.created",
+      livemode: false,
+      data: {
+        object: {
+          metadata: { campaignId: "cmp-mismatch" },
+          amount: 250000,
+          currency: "usd",
+        },
+      },
+    });
+    const transferBody = await transferPortal.json() as { outcome?: string; error?: string };
+    check(
+      "transfer.created is bound to the RallySafe release gate",
+      transferPortal.status === 200 && (transferBody.outcome?.includes("TRANSFER_PORTAL_LOCK") ?? false),
+      `${transferPortal.status} ${transferBody.outcome ?? ""}`,
+    );
+    const grantProbe = runAsRole(
+      psql,
+      port,
+      "gg_webhook",
+      "anon",
+      "SELECT count(*) FROM public.rallysafe_escrow_campaigns;",
+    );
+    check(
+      "adapter PostgREST fidelity refuses anon escrow reads without grants",
+      grantProbe.status !== 0 || grantProbe.output.trim() === "0",
+      grantProbe.output.trim(),
+    );
 
     runPsql(
       psql,

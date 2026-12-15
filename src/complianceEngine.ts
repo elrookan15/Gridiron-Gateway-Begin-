@@ -104,36 +104,50 @@ export const RECRUITS_DB: Record<string, RecruitRecord> = {
   }
 };
 
-// Initial Seed Recruiting Periods
+function seedPeriod(
+  id: string,
+  division: string,
+  period_type: RecruitingPeriodRow["period_type"],
+  start_date: string,
+  end_date: string,
+  methods: RecruitingPeriodRow["contact_methods_allowed"],
+  citation: string,
+): RecruitingPeriodRow {
+  return {
+    id,
+    sport: "football",
+    division,
+    period_type,
+    applies_to_class_year: "all",
+    contact_methods_allowed: methods,
+    start_date,
+    end_date,
+    season_year: 2026,
+    source_citation: citation,
+    created_by: "admin_compliance_01",
+    updated_at: "2026-08-01T00:00:00.000Z",
+  };
+}
+
+const ELECTRONIC_WRITTEN: RecruitingPeriodRow["contact_methods_allowed"] = ["electronic", "written"];
+const FULL_CONTACT: RecruitingPeriodRow["contact_methods_allowed"] = ["electronic", "written", "call", "in_person"];
+const DEAD_METHODS: RecruitingPeriodRow["contact_methods_allowed"] = [];
+
+/** Data-driven calendar across FBS/FCS/DII/DIII/NAIA/JUCO. Unknown divisions fail closed. */
 export let RECRUITING_PERIODS_DB: RecruitingPeriodRow[] = [
-  {
-    id: "PER-2026-FB-FBS-QUIET-AUG",
-    sport: "football",
-    division: "FBS",
-    period_type: "quiet",
-    applies_to_class_year: "all",
-    contact_methods_allowed: ["electronic", "written"],
-    start_date: "2026-08-01T00:00:00.000Z",
-    end_date: "2026-08-31T23:59:59.000Z",
-    season_year: 2026,
-    source_citation: "NCAA Div I Bylaw 13.17.4 - August Quiet Period",
-    created_by: "admin_compliance_01",
-    updated_at: "2026-08-01T00:00:00.000Z"
-  },
-  {
-    id: "PER-2026-FB-FBS-CONTACT-DEC",
-    sport: "football",
-    division: "FBS",
-    period_type: "contact",
-    applies_to_class_year: "all",
-    contact_methods_allowed: ["electronic", "written", "call", "in_person"],
-    start_date: "2026-12-01T00:00:00.000Z",
-    end_date: "2026-12-20T23:59:59.000Z",
-    season_year: 2026,
-    source_citation: "NCAA Div I Football Contact Period Bylaw 13.17.4.1",
-    created_by: "admin_compliance_01",
-    updated_at: "2026-08-01T00:00:00.000Z"
-  }
+  seedPeriod("PER-2026-FB-FBS-QUIET-AUG", "FBS", "quiet", "2026-08-01T00:00:00.000Z", "2026-08-31T23:59:59.000Z", ELECTRONIC_WRITTEN, "NCAA Div I Bylaw 13.17.4 - August Quiet Period"),
+  seedPeriod("PER-2026-FB-FBS-CONTACT-DEC", "FBS", "contact", "2026-12-01T00:00:00.000Z", "2026-12-20T23:59:59.000Z", FULL_CONTACT, "NCAA Div I Football Contact Period Bylaw 13.17.4.1"),
+  seedPeriod("PER-2026-FB-FBS-DEAD-POST", "FBS", "dead", "2026-12-21T00:00:00.000Z", "2027-01-31T23:59:59.000Z", DEAD_METHODS, "NCAA Div I Football Dead Period after December contact window"),
+  seedPeriod("PER-2026-FB-FCS-CONTACT-DEC", "FCS", "contact", "2026-12-01T00:00:00.000Z", "2026-12-20T23:59:59.000Z", FULL_CONTACT, "NCAA FCS football contact calendar"),
+  seedPeriod("PER-2026-FB-FCS-DEAD-POST", "FCS", "dead", "2026-12-21T00:00:00.000Z", "2027-01-31T23:59:59.000Z", DEAD_METHODS, "NCAA FCS football dead period"),
+  seedPeriod("PER-2026-FB-DII-CONTACT-DEC", "DII", "contact", "2026-12-01T00:00:00.000Z", "2026-12-20T23:59:59.000Z", FULL_CONTACT, "NCAA DII football contact calendar"),
+  seedPeriod("PER-2026-FB-DII-DEAD-POST", "DII", "dead", "2026-12-21T00:00:00.000Z", "2027-01-31T23:59:59.000Z", DEAD_METHODS, "NCAA DII football dead period"),
+  seedPeriod("PER-2026-FB-DIII-CONTACT-DEC", "DIII", "contact", "2026-12-01T00:00:00.000Z", "2026-12-20T23:59:59.000Z", FULL_CONTACT, "NCAA DIII football contact calendar"),
+  seedPeriod("PER-2026-FB-DIII-DEAD-POST", "DIII", "dead", "2026-12-21T00:00:00.000Z", "2027-01-31T23:59:59.000Z", DEAD_METHODS, "NCAA DIII football dead period"),
+  seedPeriod("PER-2026-FB-NAIA-CONTACT-DEC", "NAIA", "contact", "2026-12-01T00:00:00.000Z", "2026-12-20T23:59:59.000Z", FULL_CONTACT, "NAIA football contact calendar"),
+  seedPeriod("PER-2026-FB-NAIA-DEAD-POST", "NAIA", "dead", "2026-12-21T00:00:00.000Z", "2027-01-31T23:59:59.000Z", DEAD_METHODS, "NAIA football dead period"),
+  seedPeriod("PER-2026-FB-JUCO-CONTACT-DEC", "JUCO", "contact", "2026-12-01T00:00:00.000Z", "2026-12-20T23:59:59.000Z", FULL_CONTACT, "NJCAA football contact calendar"),
+  seedPeriod("PER-2026-FB-JUCO-DEAD-POST", "JUCO", "dead", "2026-12-21T00:00:00.000Z", "2027-01-31T23:59:59.000Z", DEAD_METHODS, "NJCAA football dead period"),
 ];
 
 export let MESSAGE_SEND_ATTEMPTS_DB: MessageSendAttemptRow[] = [];
@@ -142,24 +156,11 @@ export let MESSAGES_DB: Array<{ id: string; send_attempt_id: string; coach_id: s
 export function resetPeriodsDb(customPeriods?: RecruitingPeriodRow[]) {
   if (customPeriods) {
     RECRUITING_PERIODS_DB = [...customPeriods];
-  } else {
-    RECRUITING_PERIODS_DB = [
-      {
-        id: "PER-2026-FB-FBS-QUIET-AUG",
-        sport: "football",
-        division: "FBS",
-        period_type: "quiet",
-        applies_to_class_year: "all",
-        contact_methods_allowed: ["electronic", "written"],
-        start_date: "2026-08-01T00:00:00.000Z",
-        end_date: "2026-08-31T23:59:59.000Z",
-        season_year: 2026,
-        source_citation: "NCAA Div I Bylaw 13.17.4 - August Quiet Period",
-        created_by: "admin_compliance_01",
-        updated_at: "2026-08-01T00:00:00.000Z"
-      }
-    ];
+    return;
   }
+  RECRUITING_PERIODS_DB = [
+    seedPeriod("PER-2026-FB-FBS-QUIET-AUG", "FBS", "quiet", "2026-08-01T00:00:00.000Z", "2026-08-31T23:59:59.000Z", ELECTRONIC_WRITTEN, "NCAA Div I Bylaw 13.17.4 - August Quiet Period"),
+  ];
 }
 
 /**

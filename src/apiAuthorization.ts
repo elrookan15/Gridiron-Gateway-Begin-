@@ -250,9 +250,10 @@ export function messagingFactsFromServer(
         const leftTime = Date.parse(left.record.timestamp ?? "");
         const rightTime = Date.parse(right.record.timestamp ?? "");
         if (leftTime !== rightTime) return leftTime - rightTime;
-        const leftId = left.record.athleteId;
-        const rightId = right.record.athleteId;
-        if (leftId !== rightId) return leftId < rightId ? -1 : 1;
+        // Same-ms tie-break: a revoke sorts after a grant so the revoke wins as latest.
+        const leftRevoked = left.record.revokedAt ? 1 : 0;
+        const rightRevoked = right.record.revokedAt ? 1 : 0;
+        if (leftRevoked !== rightRevoked) return leftRevoked - rightRevoked;
         return left.index - right.index;
       })
     : [];
@@ -295,6 +296,14 @@ export function telemetryReadAllowed(
   return schoolClaimsMatch(schoolId, athleteSchoolId);
 }
 
+/** Sources that lock a school against CSV overwrite. Includes schools-table backfill. */
+export function isTrustedDirectoryLockSource(dataSource: string): boolean {
+  return dataSource === "cfbd"
+    || dataSource === "cfbd_api"
+    || dataSource === "sidearm_scrape"
+    || dataSource === "schools";
+}
+
 export function csvImportDecision(
   programs: readonly { id: string }[],
   coaches: readonly { schoolId: string }[],
@@ -310,7 +319,7 @@ export function csvImportDecision(
   }
   if (programs.length === 0 && coaches.length === 0) return { ok: false, error: "CSV_EMPTY" };
   const trusted = new Set(
-    existing.filter((program) => program.dataSource === "cfbd" || program.dataSource === "sidearm_scrape").map((program) => program.id),
+    existing.filter((program) => isTrustedDirectoryLockSource(program.dataSource)).map((program) => program.id),
   );
   if (programs.some((program) => trusted.has(program.id)) || coaches.some((coach) => trusted.has(coach.schoolId))) {
     return { ok: false, error: "TRUSTED_DIRECTORY_LOCKED" };

@@ -2,8 +2,10 @@
  * Server-only Postgres writer for production `schools` + `college_coaches`.
  * Never import from the Vite SPA — service role must stay off the bundle.
  */
-import type { CanonicalProgramRecord, DatabaseCoach, DatabaseSchool } from "../types";
+import type { CanonicalProgramRecord, DatabaseCoach, DatabaseSchool, DivisionTierEnum } from "../types";
 import { toDatabaseSchool } from "../types";
+import { isTrustedDirectoryLockSource } from "../apiAuthorization";
+import { tierToCollegeDivision } from "./directoryMappers";
 import {
   getServiceRoleClient,
   isServiceRoleConfigured,
@@ -120,12 +122,11 @@ async function backfillTrustedDirectoryLocks(): Promise<DirectoryPersistResult> 
     if (!programs.ok) return { ok: false, upserted: 0, error: programs.error };
     for (const row of programs.rows) {
       const source = String(row.data_source ?? "");
-      if (source === "cfbd" || source === "cfbd_api" || source === "sidearm_scrape") {
-        trustedProgramRows += 1;
-        const schoolId = String(row.id);
-        if (!locked.has(schoolId)) {
-          locks.push({ school_id: schoolId, data_source: source === "cfbd_api" ? "cfbd" : source, updated_at: stamped });
-        }
+      if (!isTrustedDirectoryLockSource(source) || source === "schools") continue;
+      trustedProgramRows += 1;
+      const schoolId = String(row.id);
+      if (!locked.has(schoolId)) {
+        locks.push({ school_id: schoolId, data_source: source === "cfbd_api" ? "cfbd" : source, updated_at: stamped });
       }
     }
   }
@@ -182,14 +183,24 @@ async function selectDirectoryRows(
   return { ok: false, rows: [], error: `${table} list exceeded the page ceiling.` };
 }
 
+const KNOWN_SCHOOL_TIERS = new Set<string>([
+  "FBS_POWER_4",
+  "FBS_GROUP_OF_5",
+  "FCS",
+  "D2",
+  "D3",
+  "NAIA",
+  "JUCO",
+  "PREP",
+]);
+
 export async function fetchSchoolDivision(schoolId: string): Promise<string | null> {
   const client = getServiceRoleClient();
   if (!client || !schoolId) return null;
   const { data, error } = await client.from("schools").select("tier").eq("school_id", schoolId).maybeSingle();
   if (error || !data || typeof data.tier !== "string") return null;
-  if (data.tier.startsWith("FBS")) return "FBS";
-  if (data.tier === "FCS" || data.tier === "NAIA") return data.tier;
-  return null;
+  if (!KNOWN_SCHOOL_TIERS.has(data.tier)) return null;
+  return tierToCollegeDivision(data.tier as DivisionTierEnum);
 }
 
 async function relationState(table: string): Promise<"present" | "missing" | "unreadable"> {
