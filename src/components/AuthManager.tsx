@@ -8,29 +8,6 @@ import { isSupabaseConfigured, supabase } from "../lib/supabaseClient";
 import { isDemoMode } from "../lib/demoMode";
 import { KeyRound, Loader2, LogIn, LogOut, ShieldCheck, UserRound } from "lucide-react";
 
-interface TestCredential {
-  label: string;
-  email: string;
-  password: string;
-  school: string;
-}
-
-/** Dev-only coach accounts for RLS / Kanban scoping verification. */
-const TEST_CREDENTIALS: readonly TestCredential[] = [
-  {
-    label: "Coach Saban",
-    email: "saban@alabama.coach",
-    password: "Gridiron2026!",
-    school: "Alabama (fbs-alabama)",
-  },
-  {
-    label: "Coach Sarkisian",
-    email: "sarkisian@texas.coach",
-    password: "Gridiron2026!",
-    school: "Texas (fbs-texas)",
-  },
-] as const;
-
 type AuthViewState = "checking" | "signed_out" | "signed_in" | "misconfigured";
 
 export const AuthManager: React.FC = () => {
@@ -91,13 +68,6 @@ export const AuthManager: React.FC = () => {
       subscription.subscription.unsubscribe();
     };
   }, []);
-
-  const handleFillCredential = (cred: TestCredential) => {
-    setEmail(cred.email);
-    setPassword(cred.password);
-    setInfoMessage(`Filled ${cred.label} — ${cred.school}. Submit to sign in.`);
-    setErrorMessage(null);
-  };
 
   const handleSignIn = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -293,31 +263,13 @@ export const AuthManager: React.FC = () => {
             </button>
           </form>
 
-          <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-4 space-y-3">
-            <p className="text-[11px] font-bold uppercase tracking-wider text-amber-300">
-              Test Credentials
+          <div className="rounded-xl border border-slate-800 bg-slate-950 p-4">
+            <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+              Test accounts stay in ops scripts
             </p>
-            <p className="text-xs text-slate-400">
-              Use the Saban / Sarkisian coach accounts seeded in Supabase Auth to verify RLS on the Kanban board.
+            <p className="text-xs text-slate-400 mt-0.5">
+              Seed coach, compliance, and recruit users with <code className="font-mono text-slate-300">npm run ops:create-test-users</code> against a test project. Passwords are never shipped in this screen.
             </p>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              {TEST_CREDENTIALS.map((cred) => (
-                <button
-                  key={cred.email}
-                  type="button"
-                  onClick={() => handleFillCredential(cred)}
-                  className="min-h-[44px] px-3 py-1.5 rounded-xl bg-slate-950 hover:bg-slate-800 border border-slate-800 text-left transition-colors"
-                >
-                  <span className="block text-xs font-bold text-white truncate">{cred.label}</span>
-                  <span className="block text-[10px] text-slate-500 font-mono truncate mt-0.5">
-                    {cred.email}
-                  </span>
-                  <span className="block text-[10px] text-amber-400/80 truncate mt-0.5">
-                    {cred.school}
-                  </span>
-                </button>
-              ))}
-            </div>
           </div>
         </div>
       )}

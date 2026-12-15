@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 import { GridironLogo } from "./GridironLogo";
 import type { AppTab, ChromeUserRole } from "../types";
+import { isDemoMode } from "../lib/demoMode";
 
 interface NavbarProps {
   activeTab: AppTab;
@@ -49,14 +50,13 @@ export const Navbar: React.FC<NavbarProps> = ({
   onToggleTheme,
 }) => {
   return (
-    <header className="sticky top-0 z-50 bg-slate-950/90 backdrop-blur-md border-b border-slate-800 text-white">
+    <header className={`sticky z-50 bg-slate-950/90 backdrop-blur-md border-b border-slate-800 text-white ${isDemoMode() ? "top-[44px]" : "top-0"}`}>
       {/* Top Banner - Live Ticker / Role Bar */}
       <div className="bg-gradient-to-r from-emerald-950 via-slate-900 to-emerald-950 border-b border-emerald-500/20 px-4 py-1.5 text-xs">
         <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-2">
           <div className="flex items-center gap-2 overflow-hidden text-slate-300">
             <span className="flex items-center gap-1 font-bold text-emerald-400 bg-emerald-950/80 px-2 py-0.5 rounded text-[10px] uppercase tracking-wider border border-emerald-500/30">
-              <Flame className="w-3 h-3 text-amber-400 animate-pulse" /> Live
-              Recruiting Feed
+              <Flame className="w-3 h-3 text-amber-400 animate-pulse" /> {isDemoMode() ? "Demo Recruiting Feed" : "Live Recruiting Feed"}
             </span>
             <span className="truncate text-slate-300">
               <strong className="text-white">5★ QB Julian Lewis</strong>{" "}

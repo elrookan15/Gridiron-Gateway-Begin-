@@ -15,6 +15,7 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 | 2026-09-22 | Stripe whsec fail-closed + schema schools DDL split | security / persistence | integration | Active |
 | 2026-12-15 | Strict TypeScript and orphan CI gates | other | qa | Active |
 | 2026-12-15 | Retired host references removed; deploy target TBD | other | devops | Active |
+| 2026-12-15 | SPA test-coach secrets + unlabeled fixture surfaces | security / ui-design-system | frontend | Active |
 
 ## Entries
 
@@ -142,3 +143,17 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Recurrence Count: 1
 - Status: Active
 - Audit: 2026-12-15, Jonathan, remove retired host from repo docs. No deploy.
+
+## [2026-12-15] SPA test-coach secrets + unlabeled fixture surfaces
+
+- Category: security / ui-design-system
+- Persona: frontend
+- File(s): `src/components/AuthManager.tsx`, `src/components/DemoDataBanner.tsx`, fixture surfaces, `src/demoHonestyTestSuite.ts`
+- Root Cause: Client bundle shipped fillable coach credentials, and mock surfaces used Live/Verified/Production copy while the demo banner scrolled away.
+- Patch: Remove credential UI; sticky demo banner; demo-aware directory copy; FixtureHonestyBanner on unlabeled mock surfaces.
+- Red Test: `npx tsx src/demoHonestyTestSuite.ts` failed on main before the patch (missing banner, credential panel present).
+- Green Test: `npm run test:demo-honesty` passed after the patch.
+- Regression Guard: `test:demo-honesty` in CI and pre-commit.
+- Residual Risk: Gateway Hub dossier copy and coach-board demo labels were not rewritten in this slice. Hosted Auth still may contain old coach users until an operator rotates them. UNVERIFIED.
+- Recurrence Count: 1
+- Status: Active

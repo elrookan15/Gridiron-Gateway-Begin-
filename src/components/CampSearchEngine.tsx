@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { CampEntry, CollegeDivision } from "../types";
 import { MOCK_CAMPS } from "../data/mockData";
+import { FixtureHonestyBanner } from "./FixtureHonestyBanner";
 import {
   Search,
   Calendar,
@@ -182,6 +183,7 @@ END:VCALENDAR`;
 
   return (
     <div className="max-w-7xl mx-auto px-4 py-8 text-white space-y-8">
+      <FixtureHonestyBanner surface="Camp search" />
       {/* Title Banner */}
       <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4 bg-gradient-to-r from-slate-900 via-slate-900 to-amber-950/40 p-6 rounded-3xl border border-slate-800 shadow-xl">
         <div>
@@ -460,7 +462,7 @@ END:VCALENDAR`;
           <div>
             <div className="flex items-center gap-2 mb-1">
               <span className="px-2.5 py-0.5 rounded-full bg-amber-500/10 text-amber-400 border border-amber-500/30 text-[10px] font-black uppercase tracking-wider flex items-center gap-1">
-                <Trophy className="w-3 h-3 text-amber-400" /> Verified Combine Record Hall
+                <Trophy className="w-3 h-3 text-amber-400" /> Fixture Combine Record Hall
               </span>
               <span className="text-xs text-slate-400 font-bold">Top 5 Performer Leaderboards</span>
             </div>
@@ -468,7 +470,7 @@ END:VCALENDAR`;
               Camp, Combine & Showcase Top Performers
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Verified top athletic benchmarks from completed regional mega camps, showcases & laser-timed combines.
+              Fixture athletic benchmarks from sample camps. These are not verified combine records.
             </p>
           </div>
 
@@ -567,7 +569,7 @@ END:VCALENDAR`;
                 {/* Performance Metric & Event Display */}
                 <div className="mt-4 pt-3 border-t border-slate-800/80 space-y-1">
                   <div className="text-center bg-slate-900/90 p-2 rounded-xl border border-slate-800">
-                    <span className="text-[9px] uppercase font-bold text-slate-500 block">Verified Result</span>
+                    <span className="text-[9px] uppercase font-bold text-slate-500 block">Fixture Result</span>
                     <span className="text-sm font-black text-lime-400 font-mono">
                       {performer.metricDisplay}
                     </span>

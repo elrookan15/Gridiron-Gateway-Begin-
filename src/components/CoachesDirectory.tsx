@@ -176,23 +176,25 @@ export const CoachesDirectory: React.FC = () => {
           <div>
             <div className="flex items-center gap-2 mb-2">
               <span className="px-3 py-1 rounded-full bg-sky-500/10 text-sky-300 border border-sky-500/30 text-[10px] font-black uppercase tracking-wider flex items-center gap-1.5">
-                <Users className="w-3.5 h-3.5 text-sky-300" /> Live College Coaches Directory
+                <Users className="w-3.5 h-3.5 text-sky-300" /> {isDemoMode() ? "Demo College Coaches Directory" : "Live College Coaches Directory"}
               </span>
               <span className="text-[10px] text-lime-400 font-bold bg-lime-500/10 px-2 py-0.5 rounded border border-lime-500/30">
-                {coaches.length} Verified Staff Rows
+                {coaches.length} {isDemoMode() ? "Demo Staff Rows" : "Verified Staff Rows"}
               </span>
             </div>
             <h1 className="text-2xl sm:text-4xl font-extrabold text-white tracking-tight">
               College Coaches & Staff Directory
             </h1>
             <p className="text-sm text-slate-300 max-w-2xl mt-1 leading-relaxed">
-              Production <code className="text-sky-300">college_coaches</code> joined to schools. Null email/phone → Contact not verified.
+              {isDemoMode()
+                ? "Labeled demo staff rows. These are not production college_coaches and were not verified."
+                : <>Production <code className="text-sky-300">college_coaches</code> joined to schools. Null email/phone → Contact not verified.</>}
             </p>
           </div>
 
           <div className="bg-slate-950/80 p-4 rounded-2xl border border-slate-800 text-center shrink-0 space-y-1">
             <span className="text-[10px] text-slate-400 font-bold uppercase tracking-wider block">
-              Live Rows
+              {isDemoMode() ? "Demo Rows" : "Live Rows"}
             </span>
             <span className="text-2xl font-mono font-bold text-lime-400">{filteredCoaches.length}</span>
           </div>
@@ -455,11 +457,9 @@ export const CoachesDirectory: React.FC = () => {
             {messageSentSuccess ? (
               <div className="p-6 bg-emerald-500/10 border border-emerald-500/40 rounded-2xl text-center space-y-2">
                 <CheckCircle2 className="w-10 h-10 text-emerald-400 mx-auto animate-bounce" />
-                <h4 className="font-extrabold text-white text-sm">Direct Message Dispatched!</h4>
+                <h4 className="font-extrabold text-white text-sm">Message not sent</h4>
                 <p className="text-xs text-slate-300">
-                  {messageCoachModal.email
-                    ? `Queued for verified staff contact at ${messageCoachModal.school}.`
-                    : "Queued locally. Contact not verified — message will not be delivered to an unpublished athletics address."}
+                  This form does not deliver mail. Contact stays unverified until a real send path exists.
                 </p>
               </div>
             ) : (

@@ -1,6 +1,7 @@
 import React, { useState, useMemo } from "react";
 import { NcaaCourse } from "../types";
 import { INITIAL_NCAA_COURSES } from "../data/mockData";
+import { FixtureHonestyBanner } from "./FixtureHonestyBanner";
 import { GraduationCap, CheckCircle2, AlertTriangle, BookOpen, Plus, Trash2, Award, Info } from "lucide-react";
 
 export const NcaaEligibilityTracker: React.FC = () => {
@@ -101,6 +102,7 @@ export const NcaaEligibilityTracker: React.FC = () => {
 
   return (
     <div className="max-w-6xl mx-auto px-4 py-8 text-white space-y-8">
+      <FixtureHonestyBanner surface="NCAA eligibility tracker" />
       {/* Title Banner */}
       <div className="bg-gradient-to-r from-slate-900 via-slate-900 to-blue-950 p-6 rounded-3xl border border-slate-800 shadow-xl flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
         <div>

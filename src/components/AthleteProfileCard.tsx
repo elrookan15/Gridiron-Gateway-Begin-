@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { AthleteProfile } from "../types";
+import { FixtureHonestyBanner } from "./FixtureHonestyBanner";
 import {
   ShieldCheck,
   Video,
@@ -158,6 +159,7 @@ export const AthleteProfileCard: React.FC<AthleteProfileCardProps> = ({
     <>
       {/* WEB VIEW (HIDDEN ON PRINT) */}
       <div className="max-w-6xl mx-auto px-4 py-8 text-white space-y-8 print:hidden">
+        <FixtureHonestyBanner surface="Athlete profile" />
         {/* 1. AT-A-GLANCE HEADER CARD */}
       <div className="bg-gradient-to-br from-slate-900 via-slate-900 to-emerald-950 border-2 border-emerald-500/40 rounded-3xl p-6 sm:p-8 shadow-2xl relative overflow-hidden">
         {/* Glowing Background Effect */}
@@ -172,8 +174,8 @@ export const AthleteProfileCard: React.FC<AthleteProfileCardProps> = ({
                   {profile.primaryPosition}
                 </div>
               </div>
-              <span className="absolute -bottom-2 -right-2 bg-emerald-500 text-slate-950 px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider shadow-lg flex items-center gap-1 border border-slate-950">
-                <ShieldCheck className="w-3 h-3" /> VERIFIED
+              <span className="absolute -bottom-2 -right-2 bg-amber-400 text-slate-950 px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider shadow-lg flex items-center gap-1 border border-slate-950">
+                FIXTURE
               </span>
             </div>
 
@@ -191,7 +193,7 @@ export const AthleteProfileCard: React.FC<AthleteProfileCardProps> = ({
                 {/* Next-Gen Phase 1 Badges */}
                 <div className="flex flex-wrap items-center gap-1.5 ml-1">
                   <span className="px-2 py-0.5 rounded-full bg-sky-500/20 border border-sky-500/40 text-sky-300 text-[10px] font-black uppercase tracking-wider flex items-center gap-1">
-                    <ShieldCheck className="w-3 h-3 text-sky-400" /> TrueSpeed Verified (22.4 MPH)
+                    <ShieldCheck className="w-3 h-3 text-sky-400" /> Fixture TrueSpeed (22.4 MPH)
                   </span>
                   <span className="px-2 py-0.5 rounded-full bg-purple-500/20 border border-purple-500/40 text-purple-300 text-[10px] font-black uppercase tracking-wider">
                     🧠 Cognition S2: 98
@@ -515,7 +517,7 @@ export const AthleteProfileCard: React.FC<AthleteProfileCardProps> = ({
               <div>
                 <div className="flex items-center gap-2">
                   <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 text-[10px] font-black uppercase tracking-wider flex items-center gap-1">
-                    <Mic className="w-3 h-3" /> Verified Athlete Pitch
+                    <Mic className="w-3 h-3" /> Fixture Athlete Pitch
                   </span>
                   <span className="text-xs text-amber-400 font-bold">30-Second Limit</span>
                 </div>
@@ -591,7 +593,7 @@ export const AthleteProfileCard: React.FC<AthleteProfileCardProps> = ({
               <h2 className="text-lg font-bold text-white flex items-center gap-2">
                 <Award className="w-5 h-5 text-amber-400" /> College Offers & Interest ({profile.offers.length})
               </h2>
-              <span className="text-xs text-slate-400">Verified Recruiting Offers (FBS, FCS, D2, D3, NAIA, JUCO)</span>
+              <span className="text-xs text-slate-400">Fixture Recruiting Offers (FBS, FCS, D2, D3, NAIA, JUCO)</span>
             </div>
 
             {profile.offers.length === 0 ? (
@@ -625,7 +627,7 @@ export const AthleteProfileCard: React.FC<AthleteProfileCardProps> = ({
           {/* VERIFIED PHYSICAL & ATHLETIC TEST NUMBERS */}
           <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-xl">
             <h2 className="text-lg font-bold text-white mb-4 flex items-center gap-2">
-              <ShieldCheck className="w-5 h-5 text-emerald-400" /> Verified Performance Benchmarks
+              <ShieldCheck className="w-5 h-5 text-emerald-400" /> Fixture Performance Benchmarks
             </h2>
 
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
@@ -831,7 +833,7 @@ export const AthleteProfileCard: React.FC<AthleteProfileCardProps> = ({
           <p className="text-xs font-bold text-slate-500 uppercase">NCAA Eligibility ID</p>
           <p className="text-lg font-black text-slate-900 font-mono">{profile.ncaaEligibilityId}</p>
           <p className="text-xs text-emerald-700 font-bold mt-1">
-            {profile.starRating ? `${"★".repeat(profile.starRating)} (${profile.starRating}-Star Recruit)` : "Verified Recruit"}
+            {profile.starRating ? `${"★".repeat(profile.starRating)} (${profile.starRating}-Star Recruit)` : "Fixture Recruit"}
           </p>
         </div>
       </div>
@@ -859,7 +861,7 @@ export const AthleteProfileCard: React.FC<AthleteProfileCardProps> = ({
       {/* VERIFIED PHYSICAL MEASURABLES & ATHLETIC TESTING */}
       <div>
         <h2 className="text-xs font-black uppercase tracking-wider text-slate-800 bg-slate-200 px-3 py-1.5 rounded-t border-b border-slate-300">
-          1. Verified Combine & Physical Metrics
+          1. Fixture Combine & Physical Metrics
         </h2>
         <table className="w-full text-left border-collapse border border-slate-300 text-xs mt-0">
           <tbody>
@@ -919,7 +921,7 @@ export const AthleteProfileCard: React.FC<AthleteProfileCardProps> = ({
       {/* OFFICIAL SCHOLARSHIP OFFERS */}
       <div>
         <h2 className="text-xs font-black uppercase tracking-wider text-slate-800 bg-slate-200 px-3 py-1.5 rounded-t border-b border-slate-300">
-          3. Verified Scholarship Offers ({profile.offers.length})
+          3. Fixture Scholarship Offers ({profile.offers.length})
         </h2>
         {profile.offers.length === 0 ? (
           <p className="p-3 border border-slate-300 text-xs italic text-slate-500">No official offers currently logged.</p>

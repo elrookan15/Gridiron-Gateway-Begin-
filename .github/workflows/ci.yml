@@ -89,6 +89,9 @@ jobs:
       - name: No Retired Host Pin Gate
         run: npm run test:no-host-pin
 
+      - name: Demo Honesty & Client Credential Gate
+        run: npm run test:demo-honesty
+
       - name: Production Bundle Verification
         run: npm run build
 

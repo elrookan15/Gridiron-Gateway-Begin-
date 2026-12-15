@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from "react";
+import { FixtureHonestyBanner } from "./FixtureHonestyBanner";
 import {
   Search,
   Filter,
@@ -466,6 +467,7 @@ export const CoachWorkspace: React.FC = () => {
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 text-slate-100 space-y-6 antialiased">
+      <FixtureHonestyBanner surface="Coach workspace" />
       {/* Toast Notification */}
       {copyNotice && (
         <div className="fixed bottom-6 right-6 z-50 bg-emerald-400 text-slate-950 font-black px-4 py-3 rounded-2xl shadow-2xl border border-emerald-300 flex items-center gap-2.5 text-xs animate-bounce">
@@ -486,8 +488,8 @@ export const CoachWorkspace: React.FC = () => {
                 <h1 className="text-xl sm:text-2xl font-black text-white tracking-tight uppercase">
                   Coaching Staff Pipeline Workspace
                 </h1>
-                <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-500/40 text-emerald-400 text-[10px] font-black tracking-wider uppercase">
-                  Live Scouting
+                <span className="px-2.5 py-0.5 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[10px] font-black tracking-wider uppercase">
+                  Fixture Scouting
                 </span>
               </div>
               <p className="text-xs text-slate-400 font-medium">
@@ -1011,7 +1013,7 @@ export const CoachWorkspace: React.FC = () => {
                   "Elite Arm Velocity & Release",
                   "First-Step Explosiveness",
                   "High Football IQ & Instincts",
-                  "Verified Academic Qualifier",
+                  "Fixture Academic Qualifier",
                   "Schedule Official Campus Visit",
                   "Contact High School Head Coach",
                 ].map((tag) => (

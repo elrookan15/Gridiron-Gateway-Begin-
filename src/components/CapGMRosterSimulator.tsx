@@ -13,6 +13,7 @@ import {
   maxAllocationDollars,
 } from "../lib/capGmMath";
 import { CAP_GM_HARD_CAP_CENTS, type CapGmPlayer, type RetentionRiskLevel } from "../types";
+import { FixtureHonestyBanner } from "./FixtureHonestyBanner";
 
 const SEED_ROSTER: CapGmPlayer[] = [
   {
@@ -110,6 +111,8 @@ export const CapGMRosterSimulator: React.FC = () => {
   const usageBarTenths = Math.min(1000, Math.max(0, Math.floor((metrics.allocatedCents * 1000) / CAP_GM_HARD_CAP_CENTS)));
 
   return (
+    <div className="space-y-3">
+      <FixtureHonestyBanner surface="CapGM roster" />
     <div className="bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col xl:flex-row min-h-[700px]">
       <div className="xl:w-96 bg-slate-950 p-6 border-b xl:border-b-0 xl:border-r border-slate-800 flex flex-col gap-8">
         <div>
@@ -266,6 +269,7 @@ export const CapGMRosterSimulator: React.FC = () => {
           })}
         </div>
       </div>
+    </div>
     </div>
   );
 };
