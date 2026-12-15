@@ -24,6 +24,7 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 | 2026-12-15 | CSV rewrite, RAM escrow, and forgeable clearance attribution | security | integration | Active |
 | 2026-12-15 | Webhook claim, escrow audit, CSV artifact, and consent binding failed open | security | integration | Active |
 | 2026-12-15 | Webhook success recorded unapplied Stripe events and consent revoke crossed schools | security | integration | Active |
+| 2026-12-15 | Claim without lease, Date.now campaign ids, and fixture-dead messaging | security | integration | Active |
 
 ## Entries
 
@@ -281,3 +282,18 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Recurrence Count: 1
 - Status: Active
 - Audit: 2026-12-15, Jonathan, NACHO round-7. Do not merge. Do not apply live.
+
+## [2026-12-15] Claim without lease, Date.now campaign ids, and fixture-dead messaging
+
+- Category: security
+- Persona: integration
+- File(s): `server.ts`, `src/lib/escrowPersist.ts`, `src/lib/directoryPersist.ts`, `src/lib/parentConsentPersist.ts`, `src/apiAuthorization.ts`, `src/complianceEngine.ts`, `src/stripeWebhookPostgresTestSuite.ts`, `scripts/runAllPreCommitChecks.ts`, `supabase/migrations/20261215030000_parent_consent_attestations.sql`
+- Root Cause: A Stripe claim had no lease, so a crash or swallowed release left `applying` and later deliveries returned 409. Campaign ids were `cmp_${Date.now()}` and persist adopted an existing `row_version`, so a same-millisecond write could hijack a funded campaign. Messaging looked up fixture coach and recruit maps, so a real officer id failed closed. Lock backfill returned when `program_directory` was missing or empty even if `schools` was populated. Amount checks ignored `payment_status`, `amount_received`, and `livemode`. Consent revoke used exact school strings. Messaging consent ordering treated a missing timestamp as later than an earlier revoke. Campaign lists stopped at the first page, so a later campaign lookup returned 503. The Postgres suite exercised SQL mimics, and pre-commit did not require that suite.
+- Patch: Claim inserts a 30-second lease and token. An unexpired lease stays in flight. An expired or null lease is reclaimed. Release requires the lease token and surfaces a lost release. Campaign ids are UUIDs. An existing row requires an integer `rowVersion`. A verified actor stands in only when coach and recruit ids match the JWT identity. Lock backfill reads populated `schools` when `program_directory` has no trusted rows and fails closed if locks still cannot be produced. Webhook funding checks amount, `amount_received`, `payment_status`, and `livemode`. Consent persist and revoke compare normalized school claims. An unparsable school timestamp lets any school-scoped revoke win. Lists page past the default 1000-row limit. The Postgres suite starts the Express handler against throwaway Postgres through a local REST subset. `test:pre-commit` step 14 runs that suite.
+- Red Test: Round-7 head `e578305` had no lease columns, minted `cmp_${Date.now()}`, adopted a missing campaign version, and looked up `COACHES_DB` for message actors. Those are source observations on that head. The new handler suite was not executed against the old code.
+- Green Test: `npx tsc --noEmit` exited 0. `npm run test:stripe-webhook`, `npm run test:spa-express-auth`, and `npm run test:pre-commit` passed. The handler suite covered signed funding and applied claim, replay, `amount_received` mismatch with claim release, unpaid checkout, expired lease reclaim, live lease 409, a campaign beyond the first page, and version refusal.
+- Regression Guard: `test:stripe-webhook` and `test:spa-express-auth` inside `test:pre-commit`.
+- Residual Risk: The handler suite uses a local REST subset, not hosted PostgREST. Hosted Stripe retries, live consent revoke row counts, live migration apply, and PostgreSQL 18 CI on this revision are UNVERIFIED. Merge does not apply. Do not merge.
+- Recurrence Count: 1
+- Status: Active
+- Audit: 2026-12-15, Jonathan, NACHO round-8. Do not merge. Do not apply live.

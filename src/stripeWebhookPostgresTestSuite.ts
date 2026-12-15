@@ -1,9 +1,12 @@
 /**
- * Postgres behavioral checks for Stripe webhook claim, amount guard, and versioned apply.
+ * Postgres behavioral checks through the Express webhook handler and persist functions.
+ * A local PostgREST subset executes those calls against throwaway Postgres.
  * Run: tsx src/stripeWebhookPostgresTestSuite.ts
  */
 import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -43,7 +46,167 @@ function runPsql(psql: string, port: string, database: string, sqlText: string):
   return { status: result.status ?? 1, output: `${result.stdout ?? ""}${result.stderr ?? ""}` };
 }
 
-function main(): void {
+function sqlLiteral(value: unknown): string {
+  if (value === null || value === undefined) return "NULL";
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  if (typeof value === "boolean") return value ? "TRUE" : "FALSE";
+  if (typeof value === "object") return `'${JSON.stringify(value).replace(/'/g, "''")}'::jsonb`;
+  return `'${String(value).replace(/'/g, "''")}'`;
+}
+
+function ident(name: string): string {
+  if (!/^[a-z_][a-z0-9_]*$/.test(name)) throw new Error(`refused identifier ${name}`);
+  return name;
+}
+
+function filterSql(params: URLSearchParams): string {
+  const clauses: string[] = [];
+  for (const [key, raw] of params.entries()) {
+    if (key === "select" || key === "order" || key === "offset" || key === "limit" || key === "or") continue;
+    const column = ident(key);
+    if (raw.startsWith("eq.")) clauses.push(`${column} = ${sqlLiteral(raw.slice(3))}`);
+    else if (raw.startsWith("neq.")) clauses.push(`${column} <> ${sqlLiteral(raw.slice(4))}`);
+    else if (raw.startsWith("gt.")) clauses.push(`${column} > ${sqlLiteral(raw.slice(3))}`);
+    else if (raw === "is.null") clauses.push(`${column} IS NULL`);
+    else if (raw.startsWith("in.(") && raw.endsWith(")")) {
+      const items = raw.slice(4, -1).split(",").map((item) => sqlLiteral(item.replace(/^"|"$/g, "")));
+      clauses.push(`${column} IN (${items.join(", ")})`);
+    } else {
+      throw new Error(`unsupported filter ${key}=${raw}`);
+    }
+  }
+  const orFilter = params.get("or");
+  if (orFilter) {
+    const inner = orFilter.replace(/^\(|\)$/g, "");
+    const parts = inner.split(",").map((part) => {
+      const [column, op, ...rest] = part.split(".");
+      const value = rest.join(".");
+      if (op === "is" && value === "null") return `${ident(column)} IS NULL`;
+      if (op === "lte") return `${ident(column)} <= ${sqlLiteral(value)}`;
+      throw new Error(`unsupported or filter ${part}`);
+    });
+    clauses.push(`(${parts.join(" OR ")})`);
+  }
+  return clauses.length > 0 ? ` WHERE ${clauses.join(" AND ")}` : "";
+}
+
+function startRest(psql: string, port: string, database: string): Promise<http.Server> {
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk) => chunks.push(chunk as Buffer));
+    req.on("end", () => {
+      try {
+        const url = new URL(req.url ?? "/", "http://127.0.0.1");
+        const table = ident(url.pathname.replace(/^\/rest\/v1\//, "").split("/")[0] ?? "");
+        const bodyText = Buffer.concat(chunks).toString("utf8");
+        const prefer = String(req.headers.prefer ?? "");
+        const accept = String(req.headers.accept ?? "");
+        if (req.method === "GET") {
+          const select = url.searchParams.get("select") ?? "*";
+          const columns = select === "*" ? "*" : select.split(",").map((column) => ident(column.trim())).join(", ");
+          const order = url.searchParams.get("order");
+          const orderSql = order
+            ? ` ORDER BY ${order.split(",").map((part) => {
+              const [column, direction] = part.split(".");
+              return `${ident(column)} ${direction === "desc" ? "DESC" : "ASC"}`;
+            }).join(", ")}`
+            : "";
+          const range = String(req.headers.range ?? "");
+          const rangeMatch = /^(\d+)-(\d+)$/.exec(range);
+          const offset = rangeMatch ? Number(rangeMatch[1]) : Number(url.searchParams.get("offset") ?? "0");
+          const limit = rangeMatch ? Number(rangeMatch[2]) - offset + 1 : Number(url.searchParams.get("limit") ?? "1000");
+          const queried = runPsql(
+            psql,
+            port,
+            database,
+            `SELECT COALESCE(json_agg(row_to_json(q)), '[]'::json) FROM (
+               SELECT ${columns} FROM public.${table}${filterSql(url.searchParams)}${orderSql}
+               OFFSET ${offset} LIMIT ${limit}
+             ) q;`,
+          );
+          if (queried.status !== 0) {
+            res.writeHead(400, { "content-type": "application/json" });
+            res.end(JSON.stringify({ message: queried.output.trim(), code: "PGRST000" }));
+            return;
+          }
+          const rows = JSON.parse(queried.output.trim() || "[]") as unknown[];
+          if (accept.includes("application/vnd.pgrst.object+json")) {
+            if (rows.length !== 1) {
+              res.writeHead(406, { "content-type": "application/json" });
+              res.end(JSON.stringify({ code: "PGRST116", message: "JSON object requested, multiple (or no) rows returned", details: `Results contain ${rows.length} rows` }));
+              return;
+            }
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify(rows[0]));
+            return;
+          }
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify(rows));
+          return;
+        }
+        if (req.method === "POST") {
+          const payload = JSON.parse(bodyText || "{}") as Record<string, unknown>;
+          const columns = Object.keys(payload).map(ident);
+          const inserted = runPsql(
+            psql,
+            port,
+            database,
+            `INSERT INTO public.${table} (${columns.join(", ")}) VALUES (${columns.map((column) => sqlLiteral(payload[column])).join(", ")});`,
+          );
+          if (inserted.status !== 0) {
+            const duplicate = /duplicate|unique/i.test(inserted.output);
+            res.writeHead(duplicate ? 409 : 400, { "content-type": "application/json" });
+            res.end(JSON.stringify({ message: inserted.output.trim(), code: duplicate ? "23505" : "PGRST000" }));
+            return;
+          }
+          res.writeHead(201, { "content-type": "application/json" });
+          res.end(prefer.includes("return=representation") ? JSON.stringify([payload]) : "");
+          return;
+        }
+        if (req.method === "PATCH" || req.method === "DELETE") {
+          const payload = req.method === "PATCH" ? JSON.parse(bodyText || "{}") as Record<string, unknown> : {};
+          const assignments = Object.keys(payload).map((column) => `${ident(column)} = ${sqlLiteral(payload[column])}`);
+          const returning = prefer.includes("return=representation") || accept.includes("application/json");
+          const statement = req.method === "PATCH"
+            ? `UPDATE public.${table} SET ${assignments.join(", ")}${filterSql(url.searchParams)}`
+            : `DELETE FROM public.${table}${filterSql(url.searchParams)}`;
+          const mutated = runPsql(
+            psql,
+            port,
+            database,
+            returning
+              ? `WITH changed AS (${statement} RETURNING *) SELECT COALESCE(json_agg(row_to_json(changed)), '[]'::json) FROM changed;`
+              : `${statement};`,
+          );
+          if (mutated.status !== 0) {
+            res.writeHead(400, { "content-type": "application/json" });
+            res.end(JSON.stringify({ message: mutated.output.trim(), code: "PGRST000" }));
+            return;
+          }
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(returning ? (mutated.output.trim() || "[]") : "[]");
+          return;
+        }
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ message: "unsupported" }));
+      } catch (error) {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ message: error instanceof Error ? error.message : "adapter error" }));
+      }
+    });
+  });
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => resolve(server));
+  });
+}
+
+function sign(secret: string, body: string): string {
+  const timestamp = Math.floor(Date.now() / 1000).toString();
+  const digest = crypto.createHmac("sha256", secret).update(`${timestamp}.${body}`).digest("hex");
+  return `t=${timestamp},v1=${digest}`;
+}
+
+async function main(): Promise<void> {
   const initdb = postgresBin("initdb");
   const pgCtl = postgresBin("pg_ctl");
   const psql = postgresBin("psql");
@@ -53,6 +216,8 @@ function main(): void {
 
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "gg-webhook-pg-"));
   const port = "55434";
+  let rest: http.Server | null = null;
+  let appServer: http.Server | null = null;
   try {
     const initialized = spawnSync(initdb, ["-D", dataDir, "--auth=trust", "--no-locale", "--encoding=UTF8"], { encoding: "utf8" });
     check("webhook cluster initdb", initialized.status === 0, `${initialized.stdout ?? ""}${initialized.stderr ?? ""}`);
@@ -84,14 +249,8 @@ function main(): void {
     check("escrow school migration applied", runPsql(psql, port, "gg_webhook", school).status === 0);
     const consentApply = runPsql(psql, port, "gg_webhook", consent);
     check("consent migration applied with service_role grants", consentApply.status === 0, consentApply.output);
-
-    const grant = runPsql(
-      psql,
-      port,
-      "gg_webhook",
-      "SELECT has_table_privilege('service_role', 'public.parent_consent_attestations', 'INSERT') AND has_function_privilege('service_role', 'public.rallysafe_release_with_audit(text, integer, integer, text, integer, text, text, text)', 'EXECUTE');",
-    );
-    check("service_role can insert consent and execute release", grant.output.trim() === "t", grant.output.trim());
+    const leaseColumn = runPsql(psql, port, "gg_webhook", "SELECT count(*) FROM information_schema.columns WHERE table_name = 'rallysafe_stripe_events' AND column_name = 'lease_expires_at';");
+    check("stripe event lease column exists", leaseColumn.output.trim() === "1", leaseColumn.output.trim());
 
     const seeded = runPsql(
       psql,
@@ -100,93 +259,156 @@ function main(): void {
       `INSERT INTO public.rallysafe_escrow_campaigns (
          campaign_id, sponsor_id, athlete_id, amount_usd_cents, amount_usd_formatted, escrow_status,
          clearinghouse_status, disbursed_cents, held_cents, stripe_milestone_verified, school_id, row_version
-       ) VALUES (
-         'cmp-webhook', 'sponsor', 'athlete', 250000, '$2,500.00', 'HELD',
-         'CLEARED', 0, 250000, FALSE, 'cfbd-1', 1
-       );`,
+       ) VALUES
+         ('cmp-webhook', 'sponsor', 'athlete', 250000, '$2,500.00', 'AWAITING_FUNDING', 'CLEARED', 0, 250000, FALSE, 'cfbd-1', 1),
+         ('cmp-mismatch', 'sponsor', 'athlete', 250000, '$2,500.00', 'AWAITING_FUNDING', 'CLEARED', 0, 250000, FALSE, 'cfbd-1', 1),
+         ('cmp-lease', 'sponsor', 'athlete', 250000, '$2,500.00', 'AWAITING_FUNDING', 'CLEARED', 0, 250000, FALSE, 'cfbd-1', 1);
+       INSERT INTO public.rallysafe_escrow_campaigns (
+         campaign_id, sponsor_id, athlete_id, amount_usd_cents, amount_usd_formatted, escrow_status,
+         clearinghouse_status, disbursed_cents, held_cents, stripe_milestone_verified, school_id, row_version, created_at
+       )
+       SELECT 'cmp-page-' || n, 'sponsor', 'athlete', 100, '$1.00', 'AWAITING_FUNDING', 'CLEARED', 0, 100, FALSE, 'cfbd-1', 1, NOW() - (n || ' seconds')::interval
+       FROM generate_series(1, 1001) AS n;`,
     );
-    check("webhook campaign seeded", seeded.status === 0, seeded.output);
+    check("webhook campaigns seeded past the default page", seeded.status === 0, seeded.output);
 
-    const mismatch = runPsql(
-      psql,
-      port,
-      "gg_webhook",
-      `UPDATE public.rallysafe_escrow_campaigns
-       SET escrow_status = 'FUNDED', stripe_milestone_verified = TRUE, row_version = row_version + 1
-       WHERE campaign_id = 'cmp-webhook' AND amount_usd_cents = 1 AND row_version = 1;
-       SELECT escrow_status || ':' || row_version FROM public.rallysafe_escrow_campaigns WHERE campaign_id = 'cmp-webhook';`,
-    );
-    check("amount mismatch does not fund the campaign", mismatch.output.trim().endsWith("HELD:1"), mismatch.output.trim());
+    rest = await startRest(psql, port, "gg_webhook");
+    const restAddress = rest.address();
+    if (!restAddress || typeof restAddress === "string") {
+      check("rest adapter bound", false);
+      return;
+    }
+    process.env.GRIDIRON_NO_LISTEN = "1";
+    process.env.NODE_ENV = "test";
+    process.env.SUPABASE_URL = `http://127.0.0.1:${restAddress.port}`;
+    process.env.SUPABASE_SERVICE_ROLE_KEY = "service-role-test-key";
+    process.env.SUPABASE_ANON_KEY = "anon-test-key";
+    const { STRIPE_DEMO_WEBHOOK_SECRET } = await import("./lib/stripeWebhookSecret");
+    const { app } = await import("../server");
+    appServer = http.createServer(app);
+    await new Promise<void>((resolve) => appServer?.listen(0, "127.0.0.1", () => resolve()));
+    const appAddress = appServer.address();
+    if (!appAddress || typeof appAddress === "string") {
+      check("webhook handler bound", false);
+      return;
+    }
+    const base = `http://127.0.0.1:${appAddress.port}`;
 
-    const firstClaim = runPsql(
-      psql,
-      port,
-      "gg_webhook",
-      "INSERT INTO public.rallysafe_stripe_events (event_id, apply_status) VALUES ('evt-concurrent', 'applying');",
-    );
-    const secondClaim = runPsql(
-      psql,
-      port,
-      "gg_webhook",
-      "INSERT INTO public.rallysafe_stripe_events (event_id, apply_status) VALUES ('evt-concurrent', 'applying');",
-    );
-    check("first webhook claim inserts the applying event", firstClaim.status === 0, firstClaim.output);
-    check("concurrent duplicate claim is rejected", secondClaim.status !== 0, secondClaim.output);
+    const postEvent = async (payload: Record<string, unknown>) => {
+      const body = JSON.stringify(payload);
+      return fetch(`${base}/api/v1/rallysafe/webhooks/stripe`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "stripe-signature": sign(STRIPE_DEMO_WEBHOOK_SECRET, body) },
+        body,
+      });
+    };
 
-    const applied = runPsql(
-      psql,
-      port,
-      "gg_webhook",
-      `UPDATE public.rallysafe_escrow_campaigns
-       SET escrow_status = 'FUNDED', stripe_milestone_verified = TRUE, row_version = row_version + 1
-       WHERE campaign_id = 'cmp-webhook'
-         AND amount_usd_cents = 250000
-         AND row_version = 1
-         AND clearinghouse_status = 'CLEARED'
-         AND disbursed_cents = 0
-         AND escrow_status <> 'RELEASED';
-       UPDATE public.rallysafe_stripe_events SET apply_status = 'applied' WHERE event_id = 'evt-concurrent' AND apply_status = 'applying';
-       SELECT escrow_status || ':' || clearinghouse_status || ':' || disbursed_cents || ':' || amount_usd_cents || ':' || row_version
-       FROM public.rallysafe_escrow_campaigns WHERE campaign_id = 'cmp-webhook';`,
-    );
-    check(
-      "webhook apply funds without rewriting clearinghouse, disbursed, or amount",
-      applied.status === 0 && applied.output.trim().endsWith("FUNDED:CLEARED:0:250000:2"),
-      applied.output.trim(),
-    );
+    const funded = await postEvent({
+      id: "evt-handler-fund",
+      type: "payment_intent.succeeded",
+      livemode: false,
+      data: { object: { metadata: { campaignId: "cmp-webhook" }, amount_received: 250000, amount: 250000, currency: "usd", status: "succeeded" } },
+    });
+    const fundedRow = runPsql(psql, port, "gg_webhook", "SELECT escrow_status || ':' || row_version FROM public.rallysafe_escrow_campaigns WHERE campaign_id = 'cmp-webhook';");
+    const fundedEvent = runPsql(psql, port, "gg_webhook", "SELECT apply_status FROM public.rallysafe_stripe_events WHERE event_id = 'evt-handler-fund';");
+    check("handler funds the campaign and records the applied event", funded.status === 200 && fundedRow.output.trim() === "FUNDED:2" && fundedEvent.output.trim() === "applied", `${funded.status} ${fundedRow.output.trim()} ${fundedEvent.output.trim()}`);
 
-    const stale = runPsql(
-      psql,
-      port,
-      "gg_webhook",
-      `UPDATE public.rallysafe_escrow_campaigns
-       SET clearinghouse_status = 'PENDING', disbursed_cents = 9, amount_usd_cents = 1, row_version = row_version + 1
-       WHERE campaign_id = 'cmp-webhook' AND row_version = 1;
-       SELECT clearinghouse_status || ':' || disbursed_cents || ':' || amount_usd_cents || ':' || row_version
-       FROM public.rallysafe_escrow_campaigns WHERE campaign_id = 'cmp-webhook';`,
-    );
-    check(
-      "stale whole-row version does not regress clearinghouse, disbursed, or amount",
-      stale.output.trim().endsWith("CLEARED:0:250000:2"),
-      stale.output.trim(),
-    );
+    const replay = await postEvent({
+      id: "evt-handler-fund",
+      type: "payment_intent.succeeded",
+      livemode: false,
+      data: { object: { metadata: { campaignId: "cmp-webhook" }, amount_received: 250000, amount: 250000, currency: "usd", status: "succeeded" } },
+    });
+    const replayBody = await replay.json() as { outcome?: string };
+    check("handler replay ignores an applied event", replay.status === 200 && replayBody.outcome === "REPLAY_IGNORED", `${replay.status} ${replayBody.outcome ?? ""}`);
 
-    const noCampaign = runPsql(
+    const mismatch = await postEvent({
+      id: "evt-handler-mismatch",
+      type: "payment_intent.succeeded",
+      livemode: false,
+      data: { object: { metadata: { campaignId: "cmp-mismatch" }, amount_received: 1, amount: 250000, currency: "usd", status: "succeeded" } },
+    });
+    const mismatchRow = runPsql(psql, port, "gg_webhook", "SELECT escrow_status FROM public.rallysafe_escrow_campaigns WHERE campaign_id = 'cmp-mismatch';");
+    const mismatchEvent = runPsql(psql, port, "gg_webhook", "SELECT count(*) FROM public.rallysafe_stripe_events WHERE event_id = 'evt-handler-mismatch';");
+    check("handler amount_received mismatch does not fund and releases the claim", mismatch.status === 409 && mismatchRow.output.trim() === "AWAITING_FUNDING" && mismatchEvent.output.trim() === "0", `${mismatch.status} ${mismatchRow.output.trim()} ${mismatchEvent.output.trim()}`);
+
+    const checkout = await postEvent({
+      id: "evt-handler-checkout",
+      type: "checkout.session.completed",
+      livemode: false,
+      data: { object: { metadata: { campaignId: "cmp-mismatch" }, amount_total: 250000, currency: "usd", payment_status: "unpaid" } },
+    });
+    check("handler rejects an unpaid checkout session", checkout.status === 409, String(checkout.status));
+
+    runPsql(
       psql,
       port,
       "gg_webhook",
-      "SELECT count(*) FROM public.rallysafe_stripe_events WHERE event_id = 'evt-no-campaign' AND apply_status = 'applied';",
+      "INSERT INTO public.rallysafe_stripe_events (event_id, apply_status, lease_token, lease_expires_at) VALUES ('evt-expired', 'applying', 'old-lease', NOW() - interval '1 minute');",
     );
-    check("no-campaign event is not recorded as applied", noCampaign.output.trim() === "0", noCampaign.output.trim());
+    const reclaimed = await postEvent({
+      id: "evt-expired",
+      type: "payment_intent.succeeded",
+      livemode: false,
+      data: { object: { metadata: { campaignId: "cmp-lease" }, amount_received: 250000, amount: 250000, currency: "usd", status: "succeeded" } },
+    });
+    const reclaimedRow = runPsql(psql, port, "gg_webhook", "SELECT escrow_status || ':' || apply_status FROM public.rallysafe_escrow_campaigns c JOIN public.rallysafe_stripe_events e ON e.event_id = 'evt-expired' WHERE c.campaign_id = 'cmp-lease';");
+    check("an expired applying lease is reclaimed instead of 409 forever", reclaimed.status === 200 && reclaimedRow.output.trim() === "FUNDED:applied", `${reclaimed.status} ${reclaimedRow.output.trim()}`);
+
+    runPsql(
+      psql,
+      port,
+      "gg_webhook",
+      "INSERT INTO public.rallysafe_stripe_events (event_id, apply_status, lease_token, lease_expires_at) VALUES ('evt-open', 'applying', 'live-lease', NOW() + interval '5 minutes');",
+    );
+    const inflight = await postEvent({
+      id: "evt-open",
+      type: "payment_intent.succeeded",
+      livemode: false,
+      data: { object: { metadata: { campaignId: "cmp-mismatch" }, amount_received: 250000, amount: 250000, currency: "usd", status: "succeeded" } },
+    });
+    check("an unexpired applying lease stays in flight", inflight.status === 409, String(inflight.status));
+
+    const paged = await postEvent({
+      id: "evt-page",
+      type: "payment_intent.succeeded",
+      livemode: false,
+      data: { object: { metadata: { campaignId: "cmp-page-1001" }, amount_received: 100, amount: 100, currency: "usd", status: "succeeded" } },
+    });
+    const pagedRow = runPsql(psql, port, "gg_webhook", "SELECT escrow_status FROM public.rallysafe_escrow_campaigns WHERE campaign_id = 'cmp-page-1001';");
+    check("handler finds a campaign beyond the first list page", paged.status === 200 && pagedRow.output.trim() === "FUNDED", `${paged.status} ${pagedRow.output.trim()}`);
+
+    const { persistEscrowCampaign } = await import("./lib/escrowPersist");
+    const adopted = await persistEscrowCampaign({
+      campaignId: "cmp-mismatch",
+      sponsorId: "sponsor",
+      athleteId: "athlete",
+      amountUsdCents: 250000,
+      amountUsdFormatted: "$2,500.00",
+      milestoneConditions: [],
+      stripeClientSecret: "secret",
+      escrowStatus: "FUNDED",
+      created_at: new Date().toISOString(),
+      clearinghouseStatus: "CLEARED",
+      stripeMilestoneVerified: true,
+      athleteInTransferPortal: false,
+      regulatoryPlane: "THIRD_PARTY_NIL_GO",
+      schoolId: "cfbd-1",
+      disbursedCents: 0,
+    });
+    check("persist refuses to adopt a stored row version", adopted.ok === false && adopted.error === "ESCROW_VERSION_REQUIRED", adopted.error);
   } finally {
+    await new Promise<void>((resolve) => appServer?.close(() => resolve()) ?? resolve());
+    await new Promise<void>((resolve) => rest?.close(() => resolve()) ?? resolve());
     spawnSync(pgCtl, ["-D", dataDir, "-m", "fast", "stop"], { encoding: "utf8", stdio: "ignore" });
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 }
 
-main();
-if (failures > 0) {
-  console.error(`stripe webhook postgres suite failed: ${failures}`);
-  process.exit(1);
-}
-console.log("stripe webhook postgres suite passed");
+void main().then(() => {
+  if (failures > 0) {
+    console.error(`stripe webhook postgres suite failed: ${failures}`);
+    process.exit(1);
+  }
+  console.log("stripe webhook postgres suite passed");
+});

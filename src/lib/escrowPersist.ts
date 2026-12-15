@@ -2,6 +2,7 @@
  * Server-only RallySafe Express campaign Postgres writers/readers.
  * Distinct from SPA `nil_transactions` athlete ledger.
  */
+import crypto from "node:crypto";
 import type { ClearinghouseStatus, NilRegulatoryPlane } from "../types";
 import { getServiceRoleClient, type PersistResult } from "./supabaseAdmin";
 
@@ -113,7 +114,10 @@ export async function persistEscrowCampaign(
     if (inserted.error) return { ok: false, upserted: 0, error: inserted.error.message };
     return { ok: true, upserted: 1 };
   }
-  const expectedVersion = campaign.rowVersion ?? Number(current.data.row_version) ?? 1;
+  if (!Number.isInteger(campaign.rowVersion)) {
+    return { ok: false, upserted: 0, error: "ESCROW_VERSION_REQUIRED" };
+  }
+  const expectedVersion = campaign.rowVersion as number;
   if (Number(current.data.row_version) !== expectedVersion) {
     return { ok: false, upserted: 0, error: "ESCROW_VERSION_CONFLICT" };
   }
@@ -213,50 +217,88 @@ export async function claimEscrowRelease(
   return { ok: true, upserted: 1 };
 }
 
+const STRIPE_CLAIM_LEASE_MS = 30_000;
+
+function stripeLeaseExpiry(): string {
+  return new Date(Date.now() + STRIPE_CLAIM_LEASE_MS).toISOString();
+}
+
 export async function claimStripeEvent(
   eventId: string,
-): Promise<PersistResult & { replay?: boolean; inflight?: boolean }> {
+): Promise<PersistResult & { replay?: boolean; inflight?: boolean; leaseToken?: string }> {
   const client = getServiceRoleClient();
   if (!client) {
     return { ok: false, upserted: 0, error: "SUPABASE_SERVICE_ROLE_KEY unset — webhook event was not claimed." };
   }
+  const leaseToken = crypto.randomUUID();
   const inserted = await client.from("rallysafe_stripe_events").insert({
     event_id: eventId,
     apply_status: "applying",
+    lease_token: leaseToken,
+    lease_expires_at: stripeLeaseExpiry(),
   });
-  if (!inserted.error) return { ok: true, upserted: 1, replay: false, inflight: false };
+  if (!inserted.error) return { ok: true, upserted: 1, replay: false, inflight: false, leaseToken };
   const duplicate = inserted.error.code === "23505" || /duplicate|unique/i.test(inserted.error.message);
   if (!duplicate) return { ok: false, upserted: 0, error: inserted.error.message };
   const existing = await client
     .from("rallysafe_stripe_events")
-    .select("apply_status")
+    .select("apply_status, lease_expires_at, lease_token")
     .eq("event_id", eventId)
     .maybeSingle();
   if (existing.error) return { ok: false, upserted: 0, error: existing.error.message };
   if (existing.data?.apply_status === "applied") return { ok: true, upserted: 0, replay: true, inflight: false };
-  return { ok: true, upserted: 0, replay: false, inflight: true };
+  const expiresAt = existing.data?.lease_expires_at ? Date.parse(String(existing.data.lease_expires_at)) : Number.NaN;
+  const leaseOpen = Number.isFinite(expiresAt) && expiresAt > Date.now();
+  if (leaseOpen) return { ok: true, upserted: 0, replay: false, inflight: true };
+  const reclaimed = await client
+    .from("rallysafe_stripe_events")
+    .update({
+      lease_token: leaseToken,
+      lease_expires_at: stripeLeaseExpiry(),
+    })
+    .eq("event_id", eventId)
+    .eq("apply_status", "applying")
+    .or(`lease_expires_at.is.null,lease_expires_at.lte.${new Date().toISOString()}`)
+    .select("event_id");
+  if (reclaimed.error) return { ok: false, upserted: 0, error: reclaimed.error.message };
+  if (!reclaimed.data || reclaimed.data.length !== 1) {
+    return { ok: true, upserted: 0, replay: false, inflight: true };
+  }
+  return { ok: true, upserted: 1, replay: false, inflight: false, leaseToken };
 }
 
-export async function finishStripeEvent(eventId: string): Promise<PersistResult> {
+export async function finishStripeEvent(eventId: string, leaseToken: string): Promise<PersistResult> {
   const client = getServiceRoleClient();
   if (!client) {
     return { ok: false, upserted: 0, error: "SUPABASE_SERVICE_ROLE_KEY unset — webhook event was not persisted." };
   }
   const { data, error } = await client
     .from("rallysafe_stripe_events")
-    .update({ apply_status: "applied" })
+    .update({ apply_status: "applied", lease_token: null, lease_expires_at: null })
     .eq("event_id", eventId)
     .eq("apply_status", "applying")
+    .eq("lease_token", leaseToken)
     .select("event_id");
   if (error) return { ok: false, upserted: 0, error: error.message };
   if (!data || data.length !== 1) return { ok: false, upserted: 0, error: "STRIPE_EVENT_CLAIM_LOST" };
   return { ok: true, upserted: 1 };
 }
 
-export async function releaseStripeEventClaim(eventId: string): Promise<void> {
+export async function releaseStripeEventClaim(eventId: string, leaseToken: string): Promise<PersistResult> {
   const client = getServiceRoleClient();
-  if (!client) return;
-  await client.from("rallysafe_stripe_events").delete().eq("event_id", eventId).eq("apply_status", "applying");
+  if (!client) {
+    return { ok: false, upserted: 0, error: "SUPABASE_SERVICE_ROLE_KEY unset — webhook claim was not released." };
+  }
+  const { data, error } = await client
+    .from("rallysafe_stripe_events")
+    .delete()
+    .eq("event_id", eventId)
+    .eq("apply_status", "applying")
+    .eq("lease_token", leaseToken)
+    .select("event_id");
+  if (error) return { ok: false, upserted: 0, error: error.message };
+  if (!data || data.length !== 1) return { ok: false, upserted: 0, error: "STRIPE_EVENT_RELEASE_LOST" };
+  return { ok: true, upserted: 1 };
 }
 
 export async function releaseEscrowWithAudit(entry: {
@@ -320,15 +362,53 @@ export async function persistEscrowAudit(entry: {
   return { ok: true, upserted: 1 };
 }
 
-export async function listEscrowCampaigns(): Promise<EscrowCampaignRecord[]> {
-  const client = getServiceRoleClient();
-  if (!client) return [];
+const LIST_PAGE = 500;
 
+async function selectAllRows(
+  table: string,
+  columns: string,
+  orderColumn: string,
+): Promise<{ ok: boolean; rows: Record<string, unknown>[]; error?: string }> {
+  const client = getServiceRoleClient();
+  if (!client) return { ok: false, rows: [], error: "SUPABASE_SERVICE_ROLE_KEY unset — list was not read." };
+  const rows: Record<string, unknown>[] = [];
+  for (let from = 0; from < 100_000; from += LIST_PAGE) {
+    const { data, error } = await client
+      .from(table)
+      .select(columns)
+      .order(orderColumn, { ascending: false })
+      .range(from, from + LIST_PAGE - 1);
+    if (error) return { ok: false, rows: [], error: error.message };
+    const page = (data ?? []) as unknown as Record<string, unknown>[];
+    rows.push(...page);
+    if (page.length < LIST_PAGE) return { ok: true, rows };
+  }
+  return { ok: false, rows: [], error: `${table} list exceeded the page ceiling.` };
+}
+
+export async function fetchEscrowCampaign(
+  campaignId: string,
+): Promise<{ ok: boolean; campaign: EscrowCampaignRecord | null; error?: string }> {
+  const client = getServiceRoleClient();
+  if (!client) return { ok: false, campaign: null, error: "SUPABASE_SERVICE_ROLE_KEY unset — campaign was not read." };
   const { data, error } = await client
     .from("rallysafe_escrow_campaigns")
     .select("*")
-    .order("created_at", { ascending: false });
+    .eq("campaign_id", campaignId)
+    .maybeSingle();
+  if (error) return { ok: false, campaign: null, error: error.message };
+  if (!data) return { ok: true, campaign: null };
+  return { ok: true, campaign: fromRow(data as Record<string, unknown>) };
+}
 
-  if (error || !data) return [];
-  return data.map((row) => fromRow(row as Record<string, unknown>));
+export async function listEscrowCampaigns(): Promise<EscrowCampaignRecord[]> {
+  const listed = await selectAllRows("rallysafe_escrow_campaigns", "*", "created_at");
+  if (!listed.ok) return [];
+  return listed.rows.map((row) => fromRow(row));
+}
+
+export async function listEscrowCampaignsResult(): Promise<{ ok: boolean; campaigns: EscrowCampaignRecord[]; error?: string }> {
+  const listed = await selectAllRows("rallysafe_escrow_campaigns", "*", "created_at");
+  if (!listed.ok) return { ok: false, campaigns: [], error: listed.error };
+  return { ok: true, campaigns: listed.rows.map((row) => fromRow(row)) };
 }

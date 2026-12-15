@@ -219,6 +219,12 @@ export function evaluateComplianceGate(params: {
   message_text?: string;
   raw_request_body?: Record<string, unknown>;
   school_id?: string;
+  verifiedActor?: {
+    coachId: string;
+    recruitId: string;
+    division: string;
+    classYear: "junior" | "senior" | "transfer_portal" | "unverified";
+  };
 }): {
   httpStatus: number;
   decision: "allowed" | "blocked" | "error";
@@ -230,11 +236,30 @@ export function evaluateComplianceGate(params: {
   audit_log_id?: string;
   message_id?: string;
 } {
-  const { coach_id, recruit_id, contact_method, override_timestamp, writeAuditLog, message_text, school_id } = params;
+  const { coach_id, recruit_id, contact_method, override_timestamp, writeAuditLog, message_text, school_id, verifiedActor } = params;
 
-  // 1. Authoritative DB Lookup for Coach & Recruit (Ignore client claim)
-  const coach = COACHES_DB[coach_id];
-  const recruit = RECRUITS_DB[recruit_id];
+  // 1. Fixture rows stay authoritative for fixture ids. A JWT-bound actor may
+  // stand in only when its ids match the request, so real user ids are not
+  // rejected as missing fixture coaches.
+  const fixtureCoach = COACHES_DB[coach_id];
+  const fixtureRecruit = RECRUITS_DB[recruit_id];
+  const actorMatches = verifiedActor
+    && verifiedActor.coachId === coach_id
+    && verifiedActor.recruitId === recruit_id
+    && verifiedActor.division.length > 0;
+  const coach = fixtureCoach ?? (actorMatches
+    ? { id: coach_id, name: coach_id, school: school_id ?? "", division: verifiedActor.division }
+    : undefined);
+  const recruit = fixtureRecruit ?? (actorMatches
+    ? {
+      id: recruit_id,
+      name: recruit_id,
+      class_year: verifiedActor.classYear === "unverified" ? "junior" : verifiedActor.classYear,
+      high_school: "",
+      state: "",
+      division_target: verifiedActor.division,
+    }
+    : undefined);
 
   const now = override_timestamp ? new Date(override_timestamp) : new Date();
   const attemptTimestampStr = now.toISOString();
@@ -291,7 +316,10 @@ export function evaluateComplianceGate(params: {
   const matchedRows = RECRUITING_PERIODS_DB.filter((row) => {
     if (row.sport !== "football") return false;
     if (row.division !== coach.division) return false;
-    const appliesToClass = row.applies_to_class_year === "all" || row.applies_to_class_year === recruit.class_year;
+    const classUnverified = verifiedActor?.classYear === "unverified" && !fixtureRecruit;
+    const appliesToClass = classUnverified
+      ? row.applies_to_class_year === "all"
+      : row.applies_to_class_year === "all" || row.applies_to_class_year === recruit.class_year;
     if (!appliesToClass) return false;
 
     const start = new Date(row.start_date);

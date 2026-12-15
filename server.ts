@@ -8,6 +8,7 @@ import { GoogleGenAI } from "@google/genai";
 import dotenv from "dotenv";
 import {
   evaluateComplianceGate,
+  COACHES_DB,
   executeAndLogComplianceGate,
   MESSAGE_SEND_ATTEMPTS_DB,
   RECRUITING_PERIODS_DB,
@@ -71,6 +72,7 @@ import {
 } from "./src/apiAuthorization";
 import {
   listParentConsentAttestations,
+  listParentConsentAttestationsResult,
   persistParentConsentAttestation,
   revokeParentConsentAttestations,
 } from "./src/lib/parentConsentPersist";
@@ -82,6 +84,7 @@ import {
   persistTrustedDirectoryLocks,
   listTrustedDirectoryLocks,
   listDirectoryCoaches,
+  fetchSchoolDivision,
 } from "./src/lib/directoryPersist";
 import {
   fetchBioscanTelemetry,
@@ -95,6 +98,8 @@ import {
 } from "./src/lib/athleteSchoolPersist";
 import {
   listEscrowCampaigns,
+  listEscrowCampaignsResult,
+  fetchEscrowCampaign,
   persistEscrowCampaign,
   persistEscrowWebhookApply,
   releaseEscrowWithAudit,
@@ -783,9 +788,15 @@ app.post("/api/messages/send", mutateRateLimit, async (req, res) => {
       });
     }
   }
-  const persistedFacts = await listParentConsentAttestations();
+  const persistedFacts = await listParentConsentAttestationsResult();
+  if (isServiceRoleConfigured() && !persistedFacts.ok) {
+    return res.status(503).json({
+      error: "CONSENT_UNREADABLE",
+      message: "Parent consent attestations were not readable.",
+    });
+  }
   const facts = messagingFactsFromServer(
-    [...PARENT_CONSENT_DB, ...persistedFacts],
+    [...PARENT_CONSENT_DB, ...(persistedFacts.ok ? persistedFacts.records : [])],
     recruit_id,
     { schoolId: caller.gatewaySchoolId ?? null },
   );
@@ -818,6 +829,16 @@ app.post("/api/messages/send", mutateRateLimit, async (req, res) => {
   }
 
   // Ignore any client compliance override fields — period table re-evaluates server-side
+  const fixtureCoach = coach_id in COACHES_DB;
+  const schoolDivision = fixtureCoach ? null : await fetchSchoolDivision(recipientSchool);
+  if (!fixtureCoach && !schoolDivision) {
+    return res.status(403).json({
+      error: "MESSAGE_BLOCKED_BY_COMPLIANCE_GATE",
+      decision: "error",
+      reason: "Coach division was not verified for this school.",
+      timestamp: new Date().toISOString(),
+    });
+  }
   const result = evaluateComplianceGate({
     coach_id,
     recruit_id,
@@ -826,6 +847,9 @@ app.post("/api/messages/send", mutateRateLimit, async (req, res) => {
     message_text: safeText,
     raw_request_body: req.body,
     school_id: caller.gatewaySchoolId ?? undefined,
+    verifiedActor: schoolDivision
+      ? { coachId: coach_id, recruitId: recruit_id, division: schoolDivision, classYear: "unverified" }
+      : undefined,
   });
 
   if (result.decision !== "allowed") {
@@ -863,9 +887,15 @@ app.post("/api/v1/compliance/messaging-clearance", mutateRateLimit, async (req, 
   const athleteId = typeof body.athleteId === "string" ? body.athleteId.trim() : "";
   const messagePayload = typeof body.messagePayload === "string" ? body.messagePayload : "";
   const actionType = body.actionType;
-  const persistedFacts = await listParentConsentAttestations();
+  const persistedFacts = await listParentConsentAttestationsResult();
+  if (isServiceRoleConfigured() && !persistedFacts.ok) {
+    return res.status(503).json({
+      error: "CONSENT_UNREADABLE",
+      message: "Parent consent attestations were not readable.",
+    });
+  }
   const facts = messagingFactsFromServer(
-    [...PARENT_CONSENT_DB, ...persistedFacts],
+    [...PARENT_CONSENT_DB, ...(persistedFacts.ok ? persistedFacts.records : [])],
     athleteId,
     { schoolId: schoolId || null },
   );
@@ -1279,7 +1309,7 @@ app.post("/api/v1/compliance/parent-consent/revoke", mutateRateLimit, async (req
     });
   }
   for (const record of PARENT_CONSENT_DB) {
-    if (record.athleteId === boundAthleteId && record.schoolId === athleteSchool) record.revokedAt = revokedAt;
+    if (record.athleteId === boundAthleteId && schoolClaimsMatch(record.schoolId, athleteSchool)) record.revokedAt = revokedAt;
   }
   return res.status(200).json({ status: "CONSENT_REVOKED", athleteId: boundAthleteId, revokedAt });
 });
@@ -1287,15 +1317,21 @@ app.post("/api/v1/compliance/parent-consent/revoke", mutateRateLimit, async (req
 app.get("/api/v1/compliance/parent-consent", async (req, res) => {
   const caller = req as import("./src/serverSecurity").AuthenticatedApiRequest;
   const callerRole = parseGatewayStaffRole(caller.gatewayRole);
-  const persisted = await listParentConsentAttestations();
+  const persisted = await listParentConsentAttestationsResult();
+  if (isServiceRoleConfigured() && !persisted.ok) {
+    return res.status(503).json({
+      error: "CONSENT_UNREADABLE",
+      message: "Parent consent attestations were not readable.",
+    });
+  }
   const visible = parentConsentsForPrincipal(
-    [...PARENT_CONSENT_DB, ...persisted],
+    [...PARENT_CONSENT_DB, ...(persisted.ok ? persisted.records : [])],
     callerRole,
     caller.gatewayUserId ?? null,
   );
   const consents =
     callerRole === "COMPLIANCE_OFFICER"
-      ? visible.filter((record) => Boolean(caller.gatewaySchoolId) && record.schoolId === caller.gatewaySchoolId)
+      ? visible.filter((record) => Boolean(caller.gatewaySchoolId) && schoolClaimsMatch(record.schoolId, caller.gatewaySchoolId))
       : visible;
   res.json({ total: consents.length, consents });
 });
@@ -1560,7 +1596,7 @@ app.post("/api/v1/rallysafe/campaigns", mutateRateLimit, async (req, res) => {
     });
   }
 
-  const campaignId = `cmp_${Date.now()}`;
+  const campaignId = `cmp_${crypto.randomUUID()}`;
   const stripeClientSecret = `pi_mock_${Date.now()}_secret_${Math.random().toString(36).substring(2, 9)}`;
 
   const newCampaign: EscrowCampaign = {
@@ -1613,7 +1649,14 @@ app.post("/api/v1/rallysafe/campaigns", mutateRateLimit, async (req, res) => {
 });
 
 app.get("/api/v1/rallysafe/campaigns", async (req, res) => {
-  const fromPg = await listEscrowCampaigns();
+  const listedCampaigns = await listEscrowCampaignsResult();
+  if (isServiceRoleConfigured() && !listedCampaigns.ok) {
+    return res.status(503).json({
+      error: "ESCROW_LIST_UNAVAILABLE",
+      message: "Escrow campaigns were not readable.",
+    });
+  }
+  const fromPg = listedCampaigns.ok ? listedCampaigns.campaigns : [];
   const source = fromPg.length > 0 ? fromPg : ESCROW_CAMPAIGNS_DB;
   const callerSchool = (req as import("./src/serverSecurity").AuthenticatedApiRequest).gatewaySchoolId ?? null;
   const scoped = campaignsForSchool(source, callerSchool);
@@ -1662,9 +1705,14 @@ app.post("/api/v1/rallysafe/campaigns/:campaignId/release", mutateRateLimit, asy
     });
   }
 
-  const fromPg = await listEscrowCampaigns();
-  const campaignSource = fromPg.length > 0 ? fromPg : ESCROW_CAMPAIGNS_DB;
-  const campaign = campaignSource.find(
+  const fetched = isServiceRoleConfigured() ? await fetchEscrowCampaign(campaignId) : { ok: true, campaign: null };
+  if (!fetched.ok) {
+    return res.status(503).json({
+      error: "ESCROW_CAMPAIGN_UNAVAILABLE",
+      message: "Escrow campaign was not readable.",
+    });
+  }
+  const campaign = fetched.campaign ?? ESCROW_CAMPAIGNS_DB.find(
     (c) => c.campaignId === campaignId || c.id === campaignId
   );
   if (!campaign) {
@@ -1813,9 +1861,18 @@ app.post("/api/v1/rallysafe/webhooks/stripe", verifyStripeWebhook, async (req, r
     typeof data?.object?.metadata?.campaignId === "string"
       ? data.object.metadata.campaignId
       : undefined;
-  const fromPg = await listEscrowCampaigns();
+  const fetched = campaignId && isServiceRoleConfigured()
+    ? await fetchEscrowCampaign(campaignId)
+    : { ok: true as const, campaign: null };
+  if (!fetched.ok) {
+    return res.status(503).json({
+      error: "ESCROW_CAMPAIGN_UNAVAILABLE",
+      message: "Escrow campaign was not readable.",
+      event_id: id,
+    });
+  }
   const campaign = campaignId
-    ? (fromPg.find((c) => c.campaignId === campaignId || c.id === campaignId)
+    ? (fetched.campaign
       ?? ESCROW_CAMPAIGNS_DB.find((c) => c.campaignId === campaignId || c.id === campaignId))
     : undefined;
 
@@ -1849,8 +1906,16 @@ app.post("/api/v1/rallysafe/webhooks/stripe", verifyStripeWebhook, async (req, r
   let eventOutcome = "PROCESSED";
   let applied = false;
 
+  const leaseToken = claimed.leaseToken ?? "";
   const failApply = async (status: number, error: string, message: string) => {
-    await releaseStripeEventClaim(id);
+    const released = await releaseStripeEventClaim(id, leaseToken);
+    if (!released.ok) {
+      return res.status(503).json({
+        error: "WEBHOOK_CLAIM_RELEASE_FAILED",
+        message: "Stripe webhook claim was not released.",
+        event_id: id,
+      });
+    }
     return res.status(status).json({ error, message, event_id: id });
   };
 
@@ -1860,7 +1925,7 @@ app.post("/api/v1/rallysafe/webhooks/stripe", verifyStripeWebhook, async (req, r
       if (!verified || !campaign) {
         return failApply(503, "ESCROW_CAMPAIGN_MISSING", "Webhook funding found no campaign to apply.");
       }
-      if (!stripeAmountMatchesCampaign(data?.object, campaign as EscrowCampaignRecord)) {
+      if (!stripeAmountMatchesCampaign(type, req.body?.livemode, data?.object, campaign as EscrowCampaignRecord)) {
         return failApply(409, "ESCROW_AMOUNT_MISMATCH", "Webhook amount or currency does not match the campaign.");
       }
       if (webhookFundingAllowed(campaign.escrowStatus)) {
@@ -1886,7 +1951,7 @@ app.post("/api/v1/rallysafe/webhooks/stripe", verifyStripeWebhook, async (req, r
       if (!verified || !campaign) {
         return failApply(503, "ESCROW_CAMPAIGN_MISSING", "Webhook milestone found no campaign to apply.");
       }
-      if (!stripeAmountMatchesCampaign(data?.object, campaign as EscrowCampaignRecord)) {
+      if (!stripeAmountMatchesCampaign(type, req.body?.livemode, data?.object, campaign as EscrowCampaignRecord)) {
         return failApply(409, "ESCROW_AMOUNT_MISMATCH", "Webhook amount or currency does not match the campaign.");
       }
       if (webhookFundingAllowed(campaign.escrowStatus)) {
@@ -1920,7 +1985,14 @@ app.post("/api/v1/rallysafe/webhooks/stripe", verifyStripeWebhook, async (req, r
   }
 
   if (!applied) {
-    await releaseStripeEventClaim(id);
+    const released = await releaseStripeEventClaim(id, leaseToken);
+    if (!released.ok) {
+      return res.status(503).json({
+        error: "WEBHOOK_CLAIM_RELEASE_FAILED",
+        message: "Stripe webhook claim was not released.",
+        event_id: id,
+      });
+    }
     return res.status(fundingEvent ? 503 : 200).json({
       verified,
       received: true,
@@ -1931,9 +2003,9 @@ app.post("/api/v1/rallysafe/webhooks/stripe", verifyStripeWebhook, async (req, r
     });
   }
 
-  const recorded = await finishStripeEvent(id);
+  const recorded = await finishStripeEvent(id, leaseToken);
   if (!recorded.ok) {
-    await releaseStripeEventClaim(id);
+    await releaseStripeEventClaim(id, leaseToken);
     return res.status(503).json({
       error: "WEBHOOK_EVENT_NOT_PERSISTED",
       message: "Stripe webhook event was not recorded after a successful apply.",
@@ -1952,13 +2024,33 @@ app.post("/api/v1/rallysafe/webhooks/stripe", verifyStripeWebhook, async (req, r
 });
 
 function stripeAmountMatchesCampaign(
-  object: { amount?: unknown; amount_total?: unknown; currency?: unknown } | undefined,
+  eventType: string,
+  livemode: unknown,
+  object: {
+    amount?: unknown;
+    amount_total?: unknown;
+    amount_received?: unknown;
+    currency?: unknown;
+    payment_status?: unknown;
+    status?: unknown;
+  } | undefined,
   campaign: EscrowCampaignRecord,
 ): boolean {
-  const rawAmount = object?.amount ?? object?.amount_total;
-  const amount = typeof rawAmount === "number" ? rawAmount : Number.NaN;
+  if (typeof livemode !== "boolean") return false;
+  if (process.env.NODE_ENV === "production" && livemode !== true) return false;
   const currency = typeof object?.currency === "string" ? object.currency.toLowerCase() : "";
-  return Number.isInteger(amount) && amount === campaign.amountUsdCents && currency === "usd";
+  if (currency !== "usd") return false;
+  if (eventType === "checkout.session.completed") {
+    if (object?.payment_status !== "paid") return false;
+    return Number.isInteger(object.amount_total) && object.amount_total === campaign.amountUsdCents;
+  }
+  if (eventType === "payment_intent.succeeded") {
+    if (object?.status !== undefined && object.status !== "succeeded") return false;
+    const received = object?.amount_received;
+    const amount = typeof received === "number" ? received : object?.amount;
+    return Number.isInteger(amount) && amount === campaign.amountUsdCents;
+  }
+  return Number.isInteger(object?.amount) && object?.amount === campaign.amountUsdCents;
 }
 
 app.get("/api/v1/rallysafe/escrow/audit-log", async (req, res) => {

@@ -242,16 +242,24 @@ export function messagingFactsFromServer(
   const schoolRows = context
     ? athleteRows.filter((record) => schoolClaimsMatch(context.schoolId, record.schoolId))
     : athleteRows;
-  const ordered = schoolRows
-    .map((record, index) => ({ record, index }))
-    .sort((left, right) => {
-      const leftTime = left.record.timestamp ? Date.parse(left.record.timestamp) : Number.NaN;
-      const rightTime = right.record.timestamp ? Date.parse(right.record.timestamp) : Number.NaN;
-      if (Number.isFinite(leftTime) && Number.isFinite(rightTime) && leftTime !== rightTime) return leftTime - rightTime;
-      return left.index - right.index;
-    });
+  const timestampsComplete = schoolRows.every((record) => Number.isFinite(record.timestamp ? Date.parse(record.timestamp) : Number.NaN));
+  const ordered = timestampsComplete
+    ? schoolRows
+      .map((record, index) => ({ record, index }))
+      .sort((left, right) => {
+        const leftTime = Date.parse(left.record.timestamp ?? "");
+        const rightTime = Date.parse(right.record.timestamp ?? "");
+        if (leftTime !== rightTime) return leftTime - rightTime;
+        const leftId = left.record.athleteId;
+        const rightId = right.record.athleteId;
+        if (leftId !== rightId) return leftId < rightId ? -1 : 1;
+        return left.index - right.index;
+      })
+    : [];
   const latest = ordered.at(-1)?.record;
-  const latestRevoked = Boolean(latest?.revokedAt);
+  const latestRevoked = timestampsComplete
+    ? Boolean(latest?.revokedAt)
+    : schoolRows.some((record) => Boolean(record.revokedAt));
   const scoped = athleteRows.filter((record) => consentRecordActive(record, context));
   const ageRow = scoped.find((record) => Number.isInteger(record.athleteAge));
   return {

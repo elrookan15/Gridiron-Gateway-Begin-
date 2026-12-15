@@ -4,6 +4,7 @@
  * Run: npx tsx src/spaExpressAuthzTestSuite.ts
  */
 import type { NextFunction, Request, Response } from "express";
+import { evaluateComplianceGate } from "./complianceEngine";
 import {
   evaluateApiAuthorization,
   authorizeBioscanUpgrade,
@@ -714,6 +715,66 @@ async function main(): Promise<void> {
     { schoolId: "cfbd-1", nowMs: Date.parse("2026-12-15T00:00:00.000Z") },
   );
   check("expired consent does not unlock messaging facts", expiredFacts.hasParentalConsent === false);
+  const unorderedRevoke = messagingFactsFromServer(
+    [
+      {
+        athleteId: "athlete-1",
+        minorSafetyStatus: "VERIFIED",
+        athleteAge: 16,
+        schoolId: "cfbd-1",
+        consentScope: ["Messaging Consent"],
+        revokedAt: "2026-12-02T00:00:00.000Z",
+      },
+      {
+        athleteId: "athlete-1",
+        minorSafetyStatus: "VERIFIED",
+        athleteAge: 16,
+        schoolId: "cfbd-1",
+        consentScope: ["Messaging Consent"],
+        timestamp: "2026-12-03T00:00:00.000Z",
+      },
+    ],
+    "athlete-1",
+    { schoolId: "cfbd-1" },
+  );
+  check("an unordered revocation is not beaten by a later array index", unorderedRevoke.hasParentalConsent === false);
+  const normalizedFacts = messagingFactsFromServer(
+    [{
+      athleteId: "athlete-1",
+      minorSafetyStatus: "VERIFIED",
+      athleteAge: 16,
+      schoolId: "331",
+      consentScope: ["Messaging Consent"],
+      timestamp: "2026-12-01T00:00:00.000Z",
+    }],
+    "athlete-1",
+    { schoolId: "cfbd-331" },
+  );
+  check("consent facts match a bare school id to the cfbd claim", normalizedFacts.hasParentalConsent === true);
+  const fixtureMiss = evaluateComplianceGate({
+    coach_id: "officer-real-user",
+    recruit_id: "athlete-real-user",
+    contact_method: "electronic",
+    override_timestamp: "2026-12-10T12:00:00.000Z",
+    writeAuditLog: false,
+  });
+  const officerActor = evaluateComplianceGate({
+    coach_id: "officer-real-user",
+    recruit_id: "athlete-real-user",
+    contact_method: "electronic",
+    override_timestamp: "2026-12-10T12:00:00.000Z",
+    writeAuditLog: false,
+    verifiedActor: {
+      coachId: "officer-real-user",
+      recruitId: "athlete-real-user",
+      division: "FBS",
+      classYear: "unverified",
+    },
+  });
+  check("a real officer id is not rejected as a missing fixture coach", fixtureMiss.reason.includes("not found") && officerActor.decision === "allowed", `${fixtureMiss.reason} / ${officerActor.reason}`);
+  const serverSourceRound8 = await import("node:fs").then((fs) => fs.readFileSync(new URL("../server.ts", import.meta.url), "utf8"));
+  check("campaign ids are UUIDs", serverSourceRound8.includes("cmp_${crypto.randomUUID()}") && !serverSourceRound8.includes("cmp_${Date.now()}"));
+  check("webhook claim release errors are surfaced", serverSourceRound8.includes("WEBHOOK_CLAIM_RELEASE_FAILED") && serverSourceRound8.includes("amount_received") && serverSourceRound8.includes("payment_status"));
 
   check(
     "officer consent write requires the athlete school",

@@ -59,8 +59,8 @@ try {
   execSync("npx tsx scripts/federov/runFederovKernelTests.ts", { stdio: "inherit" });
   console.log("");
 
-  console.log("1️⃣4️⃣ Executing Stripe Webhook Secret Fail-Closed Gate...");
-  execSync("npx tsx src/stripeWebhookSecretTestSuite.ts", { stdio: "inherit" });
+  console.log("1️⃣4️⃣ Executing Stripe Webhook Secret and Postgres Handler Gate...");
+  execSync("npm run test:stripe-webhook", { stdio: "inherit" });
   console.log("");
 
   console.log("1️⃣5️⃣ Executing schema.sql Schools DDL Integrity Gate...");

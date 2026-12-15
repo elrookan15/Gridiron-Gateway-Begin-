@@ -40,10 +40,16 @@ ALTER TABLE public.directory_trusted_locks ENABLE ROW LEVEL SECURITY;
 CREATE TABLE IF NOT EXISTS public.rallysafe_stripe_events (
   event_id TEXT PRIMARY KEY,
   apply_status TEXT NOT NULL DEFAULT 'applied' CHECK (apply_status IN ('applying', 'applied')),
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  lease_expires_at TIMESTAMPTZ,
+  lease_token TEXT
 );
 ALTER TABLE public.rallysafe_stripe_events
   ADD COLUMN IF NOT EXISTS apply_status TEXT NOT NULL DEFAULT 'applied';
+ALTER TABLE public.rallysafe_stripe_events
+  ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ;
+ALTER TABLE public.rallysafe_stripe_events
+  ADD COLUMN IF NOT EXISTS lease_token TEXT;
 ALTER TABLE public.rallysafe_stripe_events ENABLE ROW LEVEL SECURITY;
 
 CREATE TABLE IF NOT EXISTS public.rallysafe_escrow_audit (
