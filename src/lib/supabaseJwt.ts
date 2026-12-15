@@ -5,7 +5,7 @@
 import { createClient } from "@supabase/supabase-js";
 
 export type SupabaseJwtResult =
-  | { ok: true; userId: string; gatewayRole: string | null }
+  | { ok: true; userId: string; gatewayRole: string | null; schoolId: string | null }
   | { ok: false; reason: "unconfigured" | "invalid" };
 
 function jwtVerifierConfig(): { url: string; anonKey: string } | null {
@@ -31,9 +31,11 @@ export async function verifySupabaseAccessToken(token: string): Promise<Supabase
   if (error || !data.user) return { ok: false, reason: "invalid" };
 
   const roleValue = data.user.app_metadata?.gateway_role;
+  const schoolValue = data.user.app_metadata?.school_id;
   return {
     ok: true,
     userId: data.user.id,
     gatewayRole: typeof roleValue === "string" ? roleValue : null,
+    schoolId: typeof schoolValue === "string" && schoolValue.trim() ? schoolValue.trim() : null,
   };
 }

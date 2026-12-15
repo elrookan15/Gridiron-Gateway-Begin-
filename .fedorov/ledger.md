@@ -16,6 +16,7 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 | 2026-12-15 | Strict TypeScript and orphan CI gates | other | qa | Active |
 | 2026-12-15 | Retired host references removed; deploy target TBD | other | devops | Active |
 | 2026-12-15 | SPA callers lacked a user JWT for Express | security | integration | Active |
+| 2026-12-15 | Express JWT gate had no route authorization | security | integration | Active |
 
 ## Entries
 
@@ -155,5 +156,19 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Green Test: suite passed; production probe on port 3010 returned 401 without a bearer and 401 for an invalid JWT.
 - Regression Guard: `test:spa-express-auth` in CI.
 - Residual Risk: Live `auth.getUser` against the hosted project is UNVERIFIED. Demo mode has no JWT, so production-like auth rejects demo Express calls.
+- Recurrence Count: 1
+- Status: Active
+
+## [2026-12-15] Express JWT gate had no route authorization
+
+- Category: security
+- Persona: integration
+- File(s): `src/apiAuthorization.ts`, `src/serverSecurity.ts`, `server.ts`, `src/spaExpressAuthzTestSuite.ts`
+- Root Cause: Any verified JWT, including ATHLETE_RECRUIT, passed `requireApiAuth`. Only CSV import checked a role. There was no tenant bind, Sidearm URLs were fetched as supplied, async auth rejections were unhandled, and unset NODE_ENV opened the API when secrets were missing. The ops token skipped the CSV role gate because it set no role.
+- Patch: Default-deny route policy with role and school_id checks. Ops token is limited to ingest routes. Sidearm fetches require public https hosts and refuse redirects. NODE_ENV fails closed unless development or test. Auth middleware forwards async errors. CSV accepts the ops token after that gate.
+- Red Test: On 651f249, unset NODE_ENV with no secrets called next, and an ATHLETE_RECRUIT JWT also called next.
+- Green Test: `npx tsx src/spaExpressAuthzTestSuite.ts` passed role, tenant, ops, SSRF, NODE_ENV, and async-rejection checks. `npm run test:spa-express-auth` and `npx tsc --noEmit` exited 0. Production server on port 3015 returned 200 for `/api/health` and 503 for unauthenticated scrape, escrow release, and unknown routes when auth secrets were unset.
+- Regression Guard: `test:spa-express-auth` now runs the authz suite in CI.
+- Residual Risk: Live hosted JWTs and school_id claims are UNVERIFIED. Seeded escrow campaigns without schoolId cannot be released. HTTP role denial with a real user token was not exercised.
 - Recurrence Count: 1
 - Status: Active

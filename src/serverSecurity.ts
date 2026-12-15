@@ -19,9 +19,19 @@ export function setAccessTokenVerifierForTests(verifier: AccessTokenVerifier | n
 export interface AuthenticatedApiRequest extends Request {
   gatewayUserId?: string;
   gatewayRole?: string | null;
+  gatewaySchoolId?: string | null;
+  gatewayOps?: boolean;
 }
 
-const IS_PROD = process.env.NODE_ENV === "production";
+function isProductionRuntime(): boolean {
+  return process.env.NODE_ENV === "production";
+}
+
+/** Open API access is limited to explicit local runtimes. Unset NODE_ENV fails closed. */
+export function isLocalAuthBypassAllowed(): boolean {
+  const nodeEnv = process.env.NODE_ENV;
+  return nodeEnv === "development" || nodeEnv === "test";
+}
 
 /** Timing-safe string compare for secrets. */
 export function safeEqual(a: string, b: string): boolean {
@@ -32,7 +42,7 @@ export function safeEqual(a: string, b: string): boolean {
 }
 
 export function sanitizeErrorMessage(err: unknown, fallback: string): string {
-  if (IS_PROD) return fallback;
+  if (!isLocalAuthBypassAllowed()) return fallback;
   if (err instanceof Error && err.message) return err.message;
   return fallback;
 }
@@ -54,16 +64,16 @@ export async function requireApiAuth(req: Request, res: Response, next: NextFunc
   const token = bearerToken(req);
 
   if (!opsToken && !jwtReady) {
-    if (IS_PROD) {
+    if (!isLocalAuthBypassAllowed()) {
       res.status(503).json({
         error: "AUTH_NOT_CONFIGURED",
-        message: "Production API auth requires Supabase JWT verification or a server ops token.",
+        message: "API auth requires Supabase JWT verification or a server ops token.",
       });
       return;
     }
     if (!(globalThis as { __ggAuthWarn?: boolean }).__ggAuthWarn) {
       console.warn(
-        "[Security] JWT verifier and API_ACCESS_TOKEN unset — API routes are open in development.",
+        "[Security] JWT verifier and API_ACCESS_TOKEN unset — API routes are open only in development or test.",
       );
       (globalThis as { __ggAuthWarn?: boolean }).__ggAuthWarn = true;
     }
@@ -77,6 +87,7 @@ export async function requireApiAuth(req: Request, res: Response, next: NextFunc
   }
 
   if (opsToken && safeEqual(token, opsToken)) {
+    (req as AuthenticatedApiRequest).gatewayOps = true;
     next();
     return;
   }
@@ -100,16 +111,26 @@ export async function requireApiAuth(req: Request, res: Response, next: NextFunc
   const authed = req as AuthenticatedApiRequest;
   authed.gatewayUserId = verified.userId;
   authed.gatewayRole = verified.gatewayRole;
+  authed.gatewaySchoolId = verified.schoolId;
+  authed.gatewayOps = false;
   next();
+}
+
+export function apiAuthGate(req: Request, res: Response, next: NextFunction): void {
+  void requireApiAuth(req, res, next).catch(next);
 }
 
 export function requireGatewayRoles(roles: readonly string[]) {
   return (req: Request, res: Response, next: NextFunction): void => {
     const role = (req as AuthenticatedApiRequest).gatewayRole;
     const openDev =
-      !IS_PROD &&
+      isLocalAuthBypassAllowed() &&
       !process.env.API_ACCESS_TOKEN?.trim() &&
       !isSupabaseJwtVerifierConfigured();
+    if ((req as AuthenticatedApiRequest).gatewayOps) {
+      next();
+      return;
+    }
     if (openDev) {
       next();
       return;
@@ -130,10 +151,10 @@ export function requireWebhookSecret(headerName: string, envVar: string) {
   return (req: Request, res: Response, next: NextFunction): void => {
     const expected = process.env[envVar]?.trim();
     if (!expected) {
-      if (IS_PROD) {
+      if (!isLocalAuthBypassAllowed()) {
         res.status(503).json({
           error: "WEBHOOK_SECRET_NOT_CONFIGURED",
-          message: `${envVar} must be set in production.`,
+          message: `${envVar} must be set outside development and test.`,
         });
         return;
       }

@@ -17,7 +17,7 @@ import {
   clampMessageText,
   createRateLimiter,
   isContactMethod,
-  requireApiAuth,
+  apiAuthGate,
   requireGatewayRoles,
   requireWebhookSecret,
   safeEqual,
@@ -40,6 +40,7 @@ import type {
 } from "./src/types";
 import { canReleaseNilEscrow } from "./src/lib/rallySafeReleaseGate";
 import { verifySupabaseAccessToken } from "./src/lib/supabaseJwt";
+import { campaignReleaseAllowed, isSidearmDirectoryUrl, requireApiAuthorization } from "./src/apiAuthorization";
 import {
   isDirectoryPostgresConfigured,
   persistCoachesToPostgres,
@@ -117,6 +118,7 @@ interface EscrowCampaign {
   stripeMilestoneVerified: boolean;
   athleteInTransferPortal: boolean;
   regulatoryPlane: NilRegulatoryPlane;
+  schoolId?: string;
 }
 
 interface RolePermissions {
@@ -357,7 +359,13 @@ app.use("/api", (req, res, next) => {
   ) {
     return next();
   }
-  return requireApiAuth(req, res, next);
+  apiAuthGate(req, res, (err?: unknown) => {
+    if (err) {
+      next(err);
+      return;
+    }
+    requireApiAuthorization(req, res, next);
+  });
 });
 
 const adminRateLimit = createRateLimiter({ windowMs: 60_000, max: 10, name: "admin-ingest" });
@@ -404,6 +412,12 @@ app.post("/api/v1/admin/scrape-sidearm", adminRateLimit, async (req, res) => {
       : undefined;
 
     if (schoolId && directoryUrl) {
+      if (!isSidearmDirectoryUrl(directoryUrl)) {
+        return res.status(400).json({
+          error: "SIDEARM_URL_REJECTED",
+          message: "Sidearm scrape URLs must be public https athletics hosts.",
+        });
+      }
       const coaches = await scrapeSidearmDirectory(schoolId, directoryUrl);
       const postgres = await upsertCoaches(coaches);
       return res.status(200).json({
@@ -1170,6 +1184,7 @@ app.post("/api/v1/rallysafe/campaigns", mutateRateLimit, async (req, res) => {
     stripeMilestoneVerified: false,
     athleteInTransferPortal: false,
     regulatoryPlane: "THIRD_PARTY_NIL_GO",
+    schoolId: (req as import("./src/serverSecurity").AuthenticatedApiRequest).gatewaySchoolId ?? undefined,
   };
 
   ESCROW_CAMPAIGNS_DB.push(newCampaign);
@@ -1235,6 +1250,15 @@ app.post("/api/v1/rallysafe/campaigns/:campaignId/release", mutateRateLimit, asy
   );
   if (!campaign) {
     return res.status(404).json({ error: "CAMPAIGN_NOT_FOUND", campaignId });
+  }
+
+  const callerSchool = (req as import("./src/serverSecurity").AuthenticatedApiRequest).gatewaySchoolId ?? null;
+  if (!campaignReleaseAllowed(campaign.schoolId, callerSchool)) {
+    return res.status(403).json({
+      error: "TENANT_MISMATCH",
+      message: "Escrow release requires a campaign school_id that matches the caller tenant.",
+      campaignId,
+    });
   }
 
   const portalLocked =

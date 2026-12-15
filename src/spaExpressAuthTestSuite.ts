@@ -54,7 +54,9 @@ async function main(): Promise<void> {
   process.env.SUPABASE_ANON_KEY = "anon-test-key";
 
   setAccessTokenVerifierForTests(async (token: string) => {
-    if (token === "valid-user-jwt") return { ok: true, userId: "user-1", gatewayRole: "HEAD_COACH_GM" };
+    if (token === "valid-user-jwt") {
+      return { ok: true, userId: "user-1", gatewayRole: "HEAD_COACH_GM", schoolId: "cfbd-1" };
+    }
     return { ok: false, reason: "invalid" };
   });
 
