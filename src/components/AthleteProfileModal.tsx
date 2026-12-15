@@ -5,6 +5,7 @@ import {
 } from "../services/schoolsApi";
 import { Loader2, X } from "lucide-react";
 import { FixtureHonestyBanner } from "./FixtureHonestyBanner";
+import { isDemoMode } from "../lib/demoMode";
 
 interface AthleteProfileModalProps {
   isOpen: boolean;
@@ -142,6 +143,8 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
 
   if (!isOpen) return null;
 
+  const fixtureView = isDemoMode();
+
   const displayName = loading
     ? "Loading…"
     : profile
@@ -199,7 +202,7 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
             <div className="space-y-6" aria-busy="true" aria-live="polite">
               <div className="flex items-center justify-center gap-2 text-slate-400 text-sm py-6">
                 <Loader2 className="w-5 h-5 animate-spin text-emerald-400 shrink-0" />
-                Syncing verified profile…
+                Syncing profile…
               </div>
               <div className="animate-pulse space-y-4">
                 <div className="h-24 bg-slate-800 rounded-xl border border-slate-800" />
@@ -208,7 +211,7 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
             </div>
           ) : profile ? (
             <div className="space-y-8">
-              <FixtureHonestyBanner surface="athlete profile modal" />
+              {fixtureView ? <FixtureHonestyBanner surface="athlete profile modal" /> : null}
               <section className="grid grid-cols-2 md:grid-cols-4 gap-3 sm:gap-4">
                 <StatCard label="Height" value={formatHeight(profile.height_inches)} />
                 <StatCard label="Weight" value={formatWeight(profile.weight_lbs)} />
@@ -223,7 +226,7 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
                   profile.media.instagram_handle) && (
                   <section>
                     <h3 className="text-sm font-bold text-slate-500 uppercase tracking-wider mb-3">
-                      Fixture Media
+                      {fixtureView ? "Fixture Media" : "Athlete Media"}
                     </h3>
                     <div className="flex flex-wrap gap-3">
                       {profile.media.hudl_link && (
@@ -264,7 +267,7 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
                 </h3>
                 {profile.offers.length === 0 ? (
                   <p className="text-sm text-slate-500 font-mono">
-                    No fixture offers reported yet.
+                    {fixtureView ? "No fixture offers reported yet." : "No offers reported yet."}
                   </p>
                 ) : (
                   <ul className="space-y-3">
@@ -296,7 +299,7 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
                         <div className="flex items-center gap-2 shrink-0 flex-wrap">
                           {offer.is_official && (
                             <span className="px-2 py-1.5 min-h-[40px] inline-flex items-center text-[10px] font-bold tracking-widest text-emerald-400 bg-emerald-400/10 border border-emerald-400/20 rounded uppercase">
-                              Fixture offer
+                              {fixtureView ? "Fixture offer" : "Official"}
                             </span>
                           )}
                           <span className="px-2 py-1.5 min-h-[40px] inline-flex items-center text-[10px] font-bold tracking-widest text-slate-400 bg-slate-800 rounded uppercase">

@@ -16,6 +16,7 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 | 2026-12-15 | Strict TypeScript and orphan CI gates | other | qa | Active |
 | 2026-12-15 | Retired host references removed; deploy target TBD | other | devops | Active |
 | 2026-12-15 | SPA test-coach secrets + unlabeled fixture surfaces | security / ui-design-system | frontend | Active |
+| 2026-12-15 | Crackable honesty digest and unconditional fixture labels | security / ui-design-system | frontend | Active |
 
 ## Entries
 
@@ -185,3 +186,18 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Residual Risk: The password remains in git history. Rotation and hosted-account deletion stay Jonathan-side UNVERIFIED.
 - Recurrence Count: 1
 - Status: Active
+
+## [2026-12-15] Crackable honesty digest and unconditional fixture labels
+
+- Category: security / ui-design-system
+- Persona: frontend
+- File(s): `src/demoHonestyTestSuite.ts`, `src/data/mockData.ts`, `src/components/AthleteProfileModal.tsx`, `src/components/SocialMediaShowcase.tsx`
+- Root Cause: Seed endorsements and social posts were `verified: true` under copy that said they were not verified. The profile modal labeled live Supabase dossier rows as fixture data. The honesty gate stored an unsalted SHA-256 plus secret length, which is an offline cracking oracle while hosted rotation is unverified, and the fragment join only hashed concatenations of a fixed length.
+- Patch: Seed rows and new social posts stay unverified, and the verified mark renders only when `post.verified`. Fixture modal copy renders only when `isDemoMode()`. The digest, length, and hash window are removed. Byte detection runs only when `HONESTY_RETIRED_SECRET` is supplied, and the scan normalizes escapes, adjacent literals, base64, char codes, and reversed text.
+- Red Test: With a probe secret, raw, split-literal, unicode-escape, base64, `fromCharCode`, and reversed reconstructions each failed the suite. `HONESTY_REQUIRE_SECRET_SCAN=1` without the env secret failed closed.
+- Green Test: `npm run test:demo-honesty`, `HONESTY_REQUIRE_DIST=1 npm run test:demo-honesty`, `npm run lint`, and `npm run test:pre-commit` exited 0. The probe secret absent from the tree passed the operator scan.
+- Regression Guard: Honesty suite checks seed `verified: true`, demo-gated modal labels, and absence of a stored digest. Dist scan remains in CI.
+- Residual Risk: GitHub Actions does not currently supply `HONESTY_RETIRED_SECRET`, so CI does not byte-scan for the retired password. Hosted account rotation is UNVERIFIED. `getAthleteProfileFull` still has no demo fixture branch, so the modal body was not renderable without Supabase in this environment.
+- Recurrence Count: 1
+- Status: Active
+- Audit: 2026-12-15, Jonathan, round-3 honesty fixes. Do not merge.

@@ -3,42 +3,117 @@
  * Reads source so unlabeled "live" copy and SPA test-coach secrets cannot return.
  * Run: npx tsx src/demoHonestyTestSuite.ts
  */
-import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-/** SHA-256 of the retired coach password. The plaintext is not stored here. */
-const RETIRED_SECRET_SHA256 = "25dfc862281142d4592d7d58554889a3380cccf4cf32df6fd2a21ba34a956e12";
-const RETIRED_SECRET_BYTES = 13;
-
-function sha256(bytes: Buffer): string {
-  return createHash("sha256").update(bytes).digest("hex");
+/**
+ * The retired coach password is not stored here, and neither is a digest of it.
+ * A digest plus a known length is an offline cracking oracle while hosted
+ * rotation is unverified. Byte detection runs only when an operator supplies
+ * the secret in HONESTY_RETIRED_SECRET, which must never be committed.
+ */
+function operatorRetiredSecret(): string | null {
+  const raw = process.env.HONESTY_RETIRED_SECRET;
+  if (typeof raw !== "string" || raw.length === 0) return null;
+  return raw;
 }
 
-function bufferContainsRetiredSecret(bytes: Buffer): boolean {
-  if (bytes.length < RETIRED_SECRET_BYTES) return false;
-  for (let index = 0; index <= bytes.length - RETIRED_SECRET_BYTES; index += 1) {
-    if (sha256(bytes.subarray(index, index + RETIRED_SECRET_BYTES)) === RETIRED_SECRET_SHA256) {
-      return true;
-    }
-  }
-  return false;
+function decodeEscapes(source: string): string {
+  return source
+    .replace(/\\u\{([0-9a-fA-F]{1,6})\}/g, (_, hex: string) => String.fromCodePoint(Number.parseInt(hex, 16)))
+    .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)))
+    .replace(/\\x([0-9a-fA-F]{2})/g, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16)))
+    .replace(/&#x([0-9a-fA-F]+);/gi, (_, hex: string) => String.fromCodePoint(Number.parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec: string) => String.fromCodePoint(Number.parseInt(dec, 10)));
 }
 
-function reconstructedSecret(source: string): boolean {
-  const literals = [...source.matchAll(/(['"`])((?:\\.|(?!\1).)*)\1/g)].map((match) => match[2] ?? "");
+function stripComments(source: string): string {
+  return source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
+}
+
+function stringLiterals(source: string): string[] {
+  return [...source.matchAll(/(['"`])((?:\\.|(?!\1).)*)\1/g)].map((match) => decodeEscapes(match[2] ?? ""));
+}
+
+function joinedLiteralWindows(literals: string[]): string[] {
+  const windows: string[] = [];
   for (let start = 0; start < literals.length; start += 1) {
     let joined = "";
-    for (let end = start; end < Math.min(literals.length, start + 6); end += 1) {
+    for (let end = start; end < Math.min(literals.length, start + 12); end += 1) {
       joined += literals[end];
-      if (joined.length === RETIRED_SECRET_BYTES && sha256(Buffer.from(joined, "utf8")) === RETIRED_SECRET_SHA256) {
-        return true;
-      }
+      windows.push(joined);
     }
   }
-  return false;
+  return windows;
+}
+
+function charCodeStrings(source: string): string[] {
+  const decoded: string[] = [];
+  const fromCharCode = [...source.matchAll(/String\.fromCharCode\(([^)]*)\)/g)];
+  for (const match of fromCharCode) {
+    const codes = (match[1] ?? "")
+      .split(",")
+      .map((part) => Number.parseInt(part.trim(), 10))
+      .filter((code) => Number.isInteger(code) && code >= 0 && code <= 0x10ffff);
+    if (codes.length > 0) decoded.push(String.fromCharCode(...codes));
+  }
+  const arrays = [...source.matchAll(/\[((?:\s*\d+\s*,){3,}\s*\d+\s*)\]/g)];
+  for (const match of arrays) {
+    const codes = (match[1] ?? "")
+      .split(",")
+      .map((part) => Number.parseInt(part.trim(), 10))
+      .filter((code) => Number.isInteger(code) && code >= 0 && code <= 0x10ffff);
+    if (codes.length >= 4) decoded.push(String.fromCharCode(...codes));
+  }
+  return decoded;
+}
+
+function base64Strings(source: string): string[] {
+  const decoded: string[] = [];
+  for (const match of source.matchAll(/[A-Za-z0-9+/]{8,}={0,2}/g)) {
+    try {
+      const text = Buffer.from(match[0], "base64").toString("utf8");
+      if (text.length > 0 && !text.includes("\uFFFD")) decoded.push(text);
+    } catch {
+      // Ignore tokens that are not valid base64.
+    }
+  }
+  return decoded;
+}
+
+function secretHaystack(bytes: Buffer): string {
+  const raw = bytes.toString("utf8");
+  const decoded = decodeEscapes(stripComments(raw));
+  const literals = stringLiterals(decoded);
+  return [
+    raw,
+    decoded,
+    decoded.split("").reverse().join(""),
+    ...joinedLiteralWindows(literals),
+    ...charCodeStrings(decoded),
+    ...base64Strings(raw),
+    ...base64Strings(decoded),
+  ].join("\n");
+}
+
+function bufferContainsOperatorSecret(bytes: Buffer, secret: string): boolean {
+  const haystack = secretHaystack(bytes);
+  if (haystack.includes(secret)) return true;
+  const reversed = secret.split("").reverse().join("");
+  if (haystack.includes(reversed)) return true;
+  const encoded = Buffer.from(secret, "utf8").toString("base64");
+  if (bytes.toString("utf8").includes(encoded)) return true;
+  const codes = [...secret].map((char) => char.charCodeAt(0)).join(",");
+  return haystack.includes(codes);
+}
+
+function exportBlock(source: string, exportName: string, nextExport: string): string {
+  const start = source.indexOf(`export const ${exportName}`);
+  const end = source.indexOf(`export const ${nextExport}`);
+  if (start < 0 || end < 0 || end <= start) return "";
+  return source.slice(start, end);
 }
 
 function walkFiles(dir: string, found: string[]): void {
@@ -139,17 +214,41 @@ const tracked = execFileSync("git", ["ls-files", "-z"], { cwd: root, encoding: "
   .filter((file) => file.length > 0);
 check("source dump with coach passwords is not tracked", !tracked.includes("gridiron_latest_code.txt"));
 
+const suiteSource = read("src/demoHonestyTestSuite.ts");
+const cryptoModule = ["node", "crypto"].join(":");
+const hashCall = ["create", "Hash"].join("") + "(";
+const digestConst = ["const", "RETIRED", "SECRET"].join("_");
+check(
+  "honesty suite does not store a crackable retired-secret digest",
+  !suiteSource.includes(`from "${cryptoModule}"`) &&
+    !suiteSource.includes(hashCall) &&
+    !suiteSource.includes(digestConst) &&
+    !/=\s*"[0-9a-f]{64}"/.test(suiteSource),
+);
+
+const operatorSecret = operatorRetiredSecret();
+if (process.env.HONESTY_REQUIRE_SECRET_SCAN === "1") {
+  check("operator retired secret is supplied for the byte scan", operatorSecret !== null);
+}
+
 const passwordHits: string[] = [];
-for (const file of tracked) {
-  const abs = path.join(root, file);
-  if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
-  const bytes = fs.readFileSync(abs);
-  if (bufferContainsRetiredSecret(bytes) || reconstructedSecret(bytes.toString("utf8"))) {
-    passwordHits.push(file);
+if (operatorSecret) {
+  for (const file of tracked) {
+    const abs = path.join(root, file);
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
+    if (bufferContainsOperatorSecret(fs.readFileSync(abs), operatorSecret)) {
+      passwordHits.push(file);
+    }
+  }
+  const extra = process.env.HONESTY_SCAN_EXTRA;
+  if (extra && fs.existsSync(extra) && fs.statSync(extra).isFile()) {
+    if (bufferContainsOperatorSecret(fs.readFileSync(extra), operatorSecret)) {
+      passwordHits.push(path.basename(extra));
+    }
   }
 }
 check(
-  "tracked files do not contain the retired coach password",
+  "tracked files do not contain the operator-supplied retired coach password",
   passwordHits.length === 0,
   passwordHits.join(", "),
 );
@@ -160,10 +259,9 @@ walkFiles(distRoot, distFiles);
 if (process.env.HONESTY_REQUIRE_DIST === "1") {
   check("built dist is present for the secret scan", distFiles.length > 0);
 }
-const distHits = distFiles.filter((abs) => {
-  const bytes = fs.readFileSync(abs);
-  return bufferContainsRetiredSecret(bytes) || reconstructedSecret(bytes.toString("utf8"));
-});
+const distHits = operatorSecret
+  ? distFiles.filter((abs) => bufferContainsOperatorSecret(fs.readFileSync(abs), operatorSecret))
+  : [];
 check(
   "built dist does not contain the retired coach password",
   distHits.length === 0,
@@ -221,10 +319,14 @@ check("profile film copy is fixture-labeled", !profileCard.includes("Official ga
 
 const profileModal = read("src/components/AthleteProfileModal.tsx");
 check(
-  "athlete profile modal labels fixture media and offers",
-  profileModal.includes("FixtureHonestyBanner") &&
+  "athlete profile modal labels fixture data only in demo mode",
+  profileModal.includes("isDemoMode") &&
+    profileModal.includes('fixtureView ? <FixtureHonestyBanner surface="athlete profile modal" /> : null') &&
+    profileModal.includes('fixtureView ? "Fixture Media" : "Athlete Media"') &&
+    profileModal.includes('fixtureView ? "No fixture offers reported yet." : "No offers reported yet."') &&
+    profileModal.includes('fixtureView ? "Fixture offer" : "Official"') &&
     !profileModal.includes("Verified Media") &&
-    !profileModal.includes("Official") &&
+    !profileModal.includes("Syncing verified profile") &&
     !profileModal.includes("No verified offers"),
 );
 
@@ -239,6 +341,21 @@ check("RoundBlock fixture escrow is labeled", roundBlock.includes("FixtureHonest
 
 const social = read("src/components/SocialMediaShowcase.tsx");
 check("social hub does not badge posts as Verified Scout Visible", !social.includes("Verified Scout Visible"));
+check(
+  "social showcase does not self-verify new posts",
+  !social.includes("verified: true") && social.includes("post.verified ?"),
+);
+const mockData = read("src/data/mockData.ts");
+const seedSocial = exportBlock(mockData, "MOCK_SOCIAL_POSTS", "INITIAL_COACH_ENDORSEMENTS");
+const seedEndorsements = exportBlock(mockData, "INITIAL_COACH_ENDORSEMENTS", "INITIAL_TOP_HIGHLIGHTS");
+check(
+  "seed social posts are not marked verified",
+  seedSocial.length > 0 && !seedSocial.includes("verified: true"),
+);
+check(
+  "seed endorsements are not marked verified",
+  seedEndorsements.length > 0 && !seedEndorsements.includes("verified: true"),
+);
 const endorsements = read("src/components/EndorsementSection.tsx");
 check(
   "endorsements are not self-verified",

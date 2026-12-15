@@ -147,7 +147,7 @@ ${youtubeFilmUrl ? `▶️ YouTube Film: ${youtubeFilmUrl}` : ""}`;
       content: postCaption,
       likes: 1,
       retweets: 0,
-      verified: true,
+      verified: false,
       videoUrl: postVideoUrl || undefined,
       mediaUrl: postMediaUrl || undefined,
       highlightTitle: postHighlightTitle || undefined,
@@ -432,8 +432,10 @@ ${youtubeFilmUrl ? `▶️ YouTube Film: ${youtubeFilmUrl}` : ""}`;
                     />
                     <div>
                       <div className="flex items-center gap-1.5">
-                        <span className="font-extrabold text-white">{post.authorName}</span>
-                        <CheckCircle2 className="w-3.5 h-3.5 text-cyan-400 fill-cyan-400/20" />
+                        <span className="font-extrabold text-white truncate">{post.authorName}</span>
+                        {post.verified ? (
+                          <CheckCircle2 className="w-3.5 h-3.5 text-cyan-400 fill-cyan-400/20 shrink-0" />
+                        ) : null}
                       </div>
                       <span className="text-[10px] text-slate-400">
                         {post.handle} • {post.timestamp}
