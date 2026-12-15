@@ -53,6 +53,14 @@ Anon REST should return rows for:
 
 Null `email` → UI shows **Contact not verified** (do not invent addresses).
 
+## RLS hardening apply
+
+Merging the RLS hardening pull request does not apply `20261215010000_athlete_column_split_and_ingest_rls.sql`. The next operator `supabase db push` applies every pending migration, including that file. Apply is operator-only. Do not merge until that apply is authorized.
+
+Rollback restores the privilege and policy snapshot captured before the first apply. It does not invent table SELECT. The rollback script checks that snapshot before it drops contact guards, and it runs as one transaction.
+
+`schema.production.sql` does not define `athlete_profiles.contact_authorized`. Applying the hardening migration to that shape aborts before the COPPA guard can be installed. Do not apply until an operator confirms the live column exists.
+
 ## Residual debt
 
 - Dossier still may join `schools_mvp_archive` / UUID paths.

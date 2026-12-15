@@ -83,6 +83,10 @@ try {
   execSync("npx tsx src/noHostPinTestSuite.ts", { stdio: "inherit" });
   console.log("");
 
+  console.log("1️⃣8️⃣ Executing RLS Policy Gate...");
+  execSync("npm run test:rls-policy", { stdio: "inherit" });
+  console.log("");
+
   console.log("⚡ ==================================================");
   console.log("🟢 ALL PRE-COMMIT STATUTORY, DIRECTORY, TELEMETRY, FEDEROV & TYPE CHECKS PASSED");
   console.log("⚡ ==================================================");
