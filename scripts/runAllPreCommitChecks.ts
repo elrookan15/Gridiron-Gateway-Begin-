@@ -67,7 +67,7 @@ try {
   execSync("npx tsx src/schemaSqlIntegrityTestSuite.ts", { stdio: "inherit" });
   console.log("");
 
-  console.log("1️⃣6️⃣ Executing demo mode, NIL valuation, NCAA clearance, and ASP gates...");
+  console.log("1️⃣6️⃣ Executing demo mode, NIL valuation, NCAA clearance, ASP, and orphan gates...");
   execSync("npm run test:demo-mode", { stdio: "inherit" });
   execSync("npm run test:nil-valuation", { stdio: "inherit" });
   execSync("npm run test:ncaa-clearance", { stdio: "inherit" });
@@ -77,6 +77,10 @@ try {
   }
   execSync("npm run test:ncaa-auditor-asp", { stdio: "inherit" });
   execSync("npm run test:ci-orphans", { stdio: "inherit" });
+  console.log("");
+
+  console.log("1️⃣7️⃣ Executing No Retired Host Pin Gate...");
+  execSync("npx tsx src/noHostPinTestSuite.ts", { stdio: "inherit" });
   console.log("");
 
   console.log("⚡ ==================================================");

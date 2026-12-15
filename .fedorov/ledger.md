@@ -14,6 +14,7 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 | 2026-09-22 | Health audit baseline (CI Cursor/** + orphan suites) | other | qa | Active — see docs/audits/2026-09-22-health-audit.md |
 | 2026-09-22 | Stripe whsec fail-closed + schema schools DDL split | security / persistence | integration | Active |
 | 2026-12-15 | Strict TypeScript and orphan CI gates | other | qa | Active |
+| 2026-12-15 | Retired host references removed; deploy target TBD | other | devops | Active |
 
 ## Entries
 
@@ -126,3 +127,18 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Residual Risk: The RLS suite body is owned by the RLS PR. This branch does not add that file.
 - Recurrence Count: 1
 - Status: Active
+
+## [2026-12-15] Retired host references removed; deploy target TBD
+
+- Category: other
+- Persona: devops
+- File(s): `.cursor/rules/fedorov-devops.mdc`, `README.md`, `docs/GRIDIRON_GATEWAY_OVERVIEW.md`, `src/noHostPinTestSuite.ts`
+- Root Cause: The devops rule still named a host that Jonathan removed from the product. Deploy docs did not say the target is undecided.
+- Patch: Replace that rule line. README and overview state deployment target TBD: Cloud Run or Firebase Hosting, Jonathan deciding. Guard checks tracked files, `package.json`, and the absent host manifest.
+- Red Test: `git grep -n -i` on the retired host name matched `.cursor/rules/fedorov-devops.mdc:23` before the edit.
+- Green Test: `npx tsx src/noHostPinTestSuite.ts` passes after the scrub.
+- Regression Guard: CI `test:no-host-pin` and pre-commit step 16.
+- Residual Risk: GitHub repository homepage URL is account metadata, not a repo file, and was not changed. UNVERIFIED whether any external deploy still points at the old host.
+- Recurrence Count: 1
+- Status: Active
+- Audit: 2026-12-15, Jonathan, remove retired host from repo docs. No deploy.
