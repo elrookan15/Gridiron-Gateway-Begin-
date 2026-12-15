@@ -19,6 +19,13 @@ import {
   parentConsentsForPrincipal,
   requireApiAuthorization,
   telemetryRecipientAllowed,
+  telemetryReadAllowed,
+  consentWriteAllowed,
+  csvImportDecision,
+  directorySnapshotForTenant,
+  clearanceCoachAllowed,
+  athleteMessageCoachAllowed,
+  releaseMilestoneAllowed,
 } from "./apiAuthorization";
 import {
   apiAuthGate,
@@ -590,6 +597,107 @@ async function main(): Promise<void> {
   else process.env.SUPABASE_URL = previousUrl;
   if (previousAnon === undefined) delete process.env.SUPABASE_ANON_KEY;
   else process.env.SUPABASE_ANON_KEY = previousAnon;
+
+  check(
+    "staff telemetry read requires the athlete school",
+    !telemetryReadAllowed("POSITION_COACH", "coach-1", "cfbd-1", "athlete-9", "cfbd-9") &&
+      telemetryReadAllowed("POSITION_COACH", "coach-1", "cfbd-1", "athlete-1", "cfbd-1") &&
+      telemetryReadAllowed("ATHLETE_RECRUIT", "athlete-1", "cfbd-1", "athlete-1", "cfbd-9") &&
+      !telemetryReadAllowed("ATHLETE_RECRUIT", "athlete-1", "cfbd-1", "athlete-9", "cfbd-1"),
+  );
+
+  const crossTenantFacts = messagingFactsFromServer(
+    [{
+      athleteId: "athlete-9",
+      minorSafetyStatus: "VERIFIED",
+      athleteAge: 16,
+      schoolId: "cfbd-9",
+      consentScope: ["Messaging Consent"],
+    }],
+    "athlete-9",
+    { schoolId: "cfbd-1" },
+  );
+  check("cross-tenant verified consent does not unlock messaging facts", crossTenantFacts.hasParentalConsent === false && crossTenantFacts.athleteAge === null);
+
+  const revokedFacts = messagingFactsFromServer(
+    [{
+      athleteId: "athlete-1",
+      minorSafetyStatus: "VERIFIED",
+      athleteAge: 16,
+      schoolId: "cfbd-1",
+      consentScope: ["Messaging Consent"],
+      revokedAt: "2026-12-01T00:00:00.000Z",
+    }],
+    "athlete-1",
+    { schoolId: "cfbd-1" },
+  );
+  check("revoked consent does not unlock messaging facts", revokedFacts.hasParentalConsent === false);
+
+  const expiredFacts = messagingFactsFromServer(
+    [{
+      athleteId: "athlete-1",
+      minorSafetyStatus: "VERIFIED",
+      athleteAge: 16,
+      schoolId: "cfbd-1",
+      consentScope: ["Messaging Consent"],
+      expiresAt: "2020-01-01T00:00:00.000Z",
+    }],
+    "athlete-1",
+    { schoolId: "cfbd-1", nowMs: Date.parse("2026-12-15T00:00:00.000Z") },
+  );
+  check("expired consent does not unlock messaging facts", expiredFacts.hasParentalConsent === false);
+
+  check(
+    "officer consent write requires the athlete school",
+    !consentWriteAllowed("COMPLIANCE_OFFICER", "athlete-9", "officer-1", "cfbd-1", "cfbd-9") &&
+      !consentWriteAllowed("COMPLIANCE_OFFICER", "athlete-9", "officer-1", "cfbd-1", null) &&
+      consentWriteAllowed("COMPLIANCE_OFFICER", "athlete-1", "officer-1", "cfbd-1", "cfbd-1"),
+  );
+
+  check(
+    "tenant CSV import rejects foreign and trusted rows",
+    csvImportDecision([{ id: "csv-juco-other" }], [{ schoolId: "csv-juco-other" }], [], "cfbd-1", false).error === "TENANT_MISMATCH" &&
+      csvImportDecision([{ id: "cfbd-1" }], [{ schoolId: "cfbd-1" }], [{ id: "cfbd-1", dataSource: "cfbd" }], "cfbd-1", false).error === "TRUSTED_DIRECTORY_LOCKED" &&
+      csvImportDecision([{ id: "cfbd-1" }], [{ schoolId: "cfbd-1" }], [], "cfbd-1", false).ok,
+  );
+
+  const snapshot = directorySnapshotForTenant(
+    [{ id: "cfbd-1" }, { id: "cfbd-9" }],
+    [
+      { schoolId: "cfbd-1", email: "hidden@example.edu", officePhone: "555" },
+      { schoolId: "cfbd-9", email: "other@example.edu", officePhone: "556" },
+    ],
+    "cfbd-1",
+  );
+  check(
+    "directory snapshot stays on the caller tenant and redacts contacts",
+    snapshot.programs.length === 1 &&
+      snapshot.coaches.length === 1 &&
+      snapshot.coaches[0]?.email === null &&
+      snapshot.coaches[0]?.officePhone === null,
+  );
+
+  check(
+    "empty coach directory does not block a school-bound clearance coach",
+    athleteMessageCoachAllowed([], "coach-live", "cfbd-1") &&
+      clearanceCoachAllowed([{ coachId: "coach-1", schoolId: "cfbd-1" }], "coach-9", "cfbd-1") === false,
+  );
+
+  check(
+    "escrow release accepts only the pending milestone",
+    releaseMilestoneAllowed("esc-1", "esc-1-pending", "FUNDED", 5000) &&
+      !releaseMilestoneAllowed("esc-1", "esc-1-paid", "FUNDED", 5000) &&
+      !releaseMilestoneAllowed("esc-1", "esc-1-pending", "RELEASED", 0),
+  );
+
+  const serverSource = await import("node:fs").then((fs) => fs.readFileSync(new URL("../server.ts", import.meta.url), "utf8"));
+  check("telemetry handler calls telemetryReadAllowed", serverSource.includes("telemetryReadAllowed("));
+  check("consent handler calls consentWriteAllowed", serverSource.includes("consentWriteAllowed("));
+  check("csv handler calls csvImportDecision", serverSource.includes("csvImportDecision("));
+  check("directory snapshot calls directorySnapshotForTenant", serverSource.includes("directorySnapshotForTenant("));
+  check("consent persist is wired", serverSource.includes("persistParentConsentAttestation("));
+  check("websocket connect does not fabricate telemetry", !serverSource.includes("currentSpeedMph: 22.8"));
+  check("json parser runs after the pre-auth rate limit", serverSource.indexOf("preAuthRateLimit(req, res, next)") < serverSource.indexOf('express.json({ limit: "2mb" })'));
 
   if (failures > 0) {
     console.error(`spa express authz suite failed: ${failures}`);

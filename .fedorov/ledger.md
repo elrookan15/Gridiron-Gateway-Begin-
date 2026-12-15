@@ -19,6 +19,7 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 | 2026-12-15 | Express JWT gate had no route authorization | security | integration | Active |
 | 2026-12-15 | Express authz left consent, aliases, sockets, and tenant lists open | security | integration | Active |
 | 2026-12-15 | Messaging, sockets, and audit still trusted client tenant claims | security | integration | Active |
+| 2026-12-15 | Express tenant reads and writes crossed schools | security | integration | Active |
 
 ## Entries
 
@@ -202,3 +203,18 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Residual Risk: Live JWT school claims, hosted consent rows, and the escrow `school_id` migration are UNVERIFIED and were not applied. Staff BioScan upgrade fails closed until an athlete JWT or consent record maps that athlete to a school. Messaging stays blocked until a compliance officer attests age.
 - Recurrence Count: 1
 - Status: Active
+
+## [2026-12-15] Express tenant reads and writes crossed schools
+
+- Category: security
+- Persona: integration
+- File(s): `server.ts`, `src/apiAuthorization.ts`, `src/serverSecurity.ts`, `src/lib/parentConsentPersist.ts`, `supabase/migrations/20261215030000_parent_consent_attestations.sql`, `src/spaExpressAuthzTestSuite.ts`
+- Root Cause: Any staff JWT could read any athlete telemetry. A compliance officer could attest any athlete, and messaging facts ignored school, scope, revocation, and expiry. Consent stayed in RAM. CSV import upserted arbitrary programs over trusted rows. Directory snapshot returned every coach email and phone. Laser posts, clearance coach ids, escrow milestone ids, body parsing order, limiter maps, websocket fan-in, fabricated socket telemetry, and empty coach directories were also unchecked.
+- Patch: Scope telemetry, consent writes, CSV rows, and directory snapshots to the caller tenant. Redact snapshot contacts. Messaging facts require matching school, messaging scope, and an unexpired unrevoked record. Persist attestations through the service role when configured. Production consent writes fail closed if persist fails. Release only the pending milestone and read the same campaign source as the list route. Parse JSON after the pre-auth limiter. Cap limiter maps and websocket clients. Stop fabricating socket telemetry.
+- Red Test: Before the patch, `POSITION_COACH` `cfbd-1` was authorized to `GET /api/v1/bioscan/telemetry/athlete-9`, and `messagingFactsFromServer` returned `hasParentalConsent: true` for a `cfbd-9` verified record.
+- Green Test: `npx tsc --noEmit` exited 0. `npm run test:spa-express-auth` passed, including the new tenant, consent, CSV, snapshot, milestone, and handler checks.
+- Regression Guard: `test:spa-express-auth` in CI.
+- Residual Risk: The attestation migration was not applied. Hosted service-role persist, live JWT school claims, and production consent writes are UNVERIFIED.
+- Recurrence Count: 1
+- Status: Active
+- Audit: 2026-12-15, Jonathan, NACHO round-3 review. Do not merge. Do not apply live.

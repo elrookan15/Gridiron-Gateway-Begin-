@@ -224,6 +224,24 @@ export function verifyStripeWebhook(req: Request, res: Response, next: NextFunct
 }
 
 /** Simple fixed-window rate limiter keyed by IP + route. */
+const RATE_LIMIT_KEY_CAP = 5000;
+
+function pruneRateLimitMap(hits: Map<string, number[]>, windowStart: number): void {
+  for (const [key, stamps] of hits) {
+    const recent = stamps.filter((stamp) => stamp > windowStart);
+    if (recent.length === 0) hits.delete(key);
+    else hits.set(key, recent);
+  }
+  if (hits.size <= RATE_LIMIT_KEY_CAP) return;
+  let dropped = 0;
+  const overflow = hits.size - RATE_LIMIT_KEY_CAP;
+  for (const key of hits.keys()) {
+    hits.delete(key);
+    dropped += 1;
+    if (dropped >= overflow) break;
+  }
+}
+
 export function createRateLimiter(options: { windowMs: number; max: number; name: string }) {
   const hits = new Map<string, number[]>();
 
@@ -231,6 +249,7 @@ export function createRateLimiter(options: { windowMs: number; max: number; name
     const key = `${options.name}:${req.ip || "unknown"}`;
     const now = Date.now();
     const windowStart = now - options.windowMs;
+    pruneRateLimitMap(hits, windowStart);
     const recent = (hits.get(key) || []).filter((t) => t > windowStart);
 
     if (recent.length >= options.max) {
@@ -251,6 +270,7 @@ export function createSocketRateLimiter(options: { windowMs: number; max: number
   const hits = new Map<string, number[]>();
   return (key: string, now = Date.now()): boolean => {
     const windowStart = now - options.windowMs;
+    pruneRateLimitMap(hits, windowStart);
     const recent = (hits.get(key) || []).filter((stamp) => stamp > windowStart);
     if (recent.length >= options.max) {
       hits.set(key, recent);

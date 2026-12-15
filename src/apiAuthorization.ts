@@ -43,7 +43,7 @@ const POLICIES: readonly RoutePolicy[] = [
   { methods: ["POST"], pattern: "/api/v1/admin/sync-cfbd", roles: [], ops: true, schoolScoped: false, athleteSelf: false },
   { methods: ["POST"], pattern: "/api/v1/admin/scrape-sidearm", roles: [], ops: true, schoolScoped: false, athleteSelf: false },
   { methods: ["POST"], pattern: "/api/v1/admin/import-schools-csv", roles: ["HEAD_COACH_GM", "COMPLIANCE_OFFICER"], ops: true, schoolScoped: true, athleteSelf: false },
-  { methods: ["GET"], pattern: "/api/v1/admin/directory-snapshot", roles: STAFF, ops: true, schoolScoped: false, athleteSelf: false },
+  { methods: ["GET"], pattern: "/api/v1/admin/directory-snapshot", roles: STAFF, ops: true, schoolScoped: true, athleteSelf: false },
   { methods: ["GET"], pattern: "/api/compliance/status", roles: STAFF, ops: false, schoolScoped: true, athleteSelf: false },
   { methods: ["POST"], pattern: "/api/messages/send", roles: ["HEAD_COACH_GM", "POSITION_COACH", "ATHLETE_RECRUIT"], ops: false, schoolScoped: true, athleteSelf: true },
   { methods: ["POST"], pattern: "/api/v1/compliance/messaging-clearance", roles: STAFF, ops: false, schoolScoped: true, athleteSelf: false },
@@ -206,21 +206,138 @@ export interface ConsentFactRecord {
   athleteId: string;
   minorSafetyStatus: string;
   athleteAge?: number;
+  schoolId?: string;
+  consentScope?: readonly string[];
+  revokedAt?: string | null;
+  expiresAt?: string | null;
+}
+
+export interface ConsentFactContext {
+  schoolId: string | null;
+  nowMs?: number;
+  requiredScope?: string;
+}
+
+function consentRecordActive(record: ConsentFactRecord, context: ConsentFactContext | undefined): boolean {
+  if (!context) return true;
+  if (!context.schoolId || record.schoolId !== context.schoolId) return false;
+  if (record.revokedAt) return false;
+  if (record.expiresAt) {
+    const expires = Date.parse(record.expiresAt);
+    if (!Number.isFinite(expires) || expires <= (context.nowMs ?? Date.now())) return false;
+  }
+  const scope = context.requiredScope ?? "Messaging Consent";
+  if (!record.consentScope || !record.consentScope.includes(scope)) return false;
+  return true;
 }
 
 export function messagingFactsFromServer(
   records: readonly ConsentFactRecord[],
   athleteId: string,
+  context?: ConsentFactContext,
 ): { athleteAge: number | null; hasParentalConsent: boolean } {
-  const ageRow = records.find(
-    (record) => record.athleteId === athleteId && Number.isInteger(record.athleteAge),
-  );
+  const scoped = records.filter((record) => record.athleteId === athleteId && consentRecordActive(record, context));
+  const ageRow = scoped.find((record) => Number.isInteger(record.athleteAge));
   return {
     athleteAge: ageRow?.athleteAge ?? null,
-    hasParentalConsent: records.some(
-      (record) => record.athleteId === athleteId && consentStatusVerified(record.minorSafetyStatus),
-    ),
+    hasParentalConsent: scoped.some((record) => consentStatusVerified(record.minorSafetyStatus)),
   };
+}
+
+export function consentWriteAllowed(
+  role: string | null,
+  athleteId: string,
+  callerUserId: string | null,
+  callerSchoolId: string | null,
+  athleteSchoolId: string | null,
+): boolean {
+  const normalized = parseGatewayStaffRole(role);
+  if (!athleteId || !callerSchoolId) return false;
+  if (normalized === "ATHLETE_RECRUIT") return callerUserId === athleteId;
+  if (normalized !== "COMPLIANCE_OFFICER") return false;
+  return Boolean(athleteSchoolId) && athleteSchoolId === callerSchoolId;
+}
+
+export function telemetryReadAllowed(
+  role: string | null,
+  userId: string | null,
+  schoolId: string | null,
+  athleteId: string,
+  athleteSchoolId: string | null,
+): boolean {
+  const normalized = parseGatewayStaffRole(role);
+  if (!normalized || !userId || !athleteId) return false;
+  if (normalized === "ATHLETE_RECRUIT") return userId === athleteId;
+  if (!schoolId || !athleteSchoolId) return false;
+  return schoolId === athleteSchoolId;
+}
+
+export function csvImportDecision(
+  programs: readonly { id: string }[],
+  coaches: readonly { schoolId: string }[],
+  existing: readonly { id: string; dataSource: string }[],
+  tenantSchoolId: string | null,
+  ops: boolean,
+): { ok: boolean; error: string } {
+  if (!ops) {
+    if (!tenantSchoolId) return { ok: false, error: "TENANT_REQUIRED" };
+    const foreignProgram = programs.some((program) => program.id !== tenantSchoolId);
+    const foreignCoach = coaches.some((coach) => coach.schoolId !== tenantSchoolId);
+    if (foreignProgram || foreignCoach) return { ok: false, error: "TENANT_MISMATCH" };
+  }
+  const trusted = new Set(
+    existing.filter((program) => program.dataSource === "cfbd" || program.dataSource === "sidearm_scrape").map((program) => program.id),
+  );
+  if (programs.some((program) => trusted.has(program.id)) || coaches.some((coach) => trusted.has(coach.schoolId))) {
+    return { ok: false, error: "TRUSTED_DIRECTORY_LOCKED" };
+  }
+  return { ok: true, error: "" };
+}
+
+export function directorySnapshotForTenant<
+  TProgram extends { id: string },
+  TCoach extends { schoolId: string; email: string | null; officePhone: string | null },
+>(
+  programs: readonly TProgram[],
+  coaches: readonly TCoach[],
+  schoolId: string | null,
+): { programs: TProgram[]; coaches: TCoach[] } {
+  if (!schoolId) return { programs: [], coaches: [] };
+  return {
+    programs: programs.filter((program) => program.id === schoolId),
+    coaches: coaches
+      .filter((coach) => coach.schoolId === schoolId)
+      .map((coach) => ({ ...coach, email: null, officePhone: null })),
+  };
+}
+
+export function clearanceCoachAllowed(
+  coaches: readonly { coachId: string; schoolId: string }[],
+  coachId: string,
+  schoolId: string | null,
+): boolean {
+  if (!schoolId || !coachId) return false;
+  const schoolCoaches = coaches.filter((coach) => coach.schoolId === schoolId);
+  if (schoolCoaches.length === 0) return true;
+  return schoolCoaches.some((coach) => coach.coachId === coachId);
+}
+
+export function athleteMessageCoachAllowed(
+  coaches: readonly { coachId: string; schoolId: string }[],
+  coachId: string,
+  athleteSchoolId: string | null,
+): boolean {
+  return clearanceCoachAllowed(coaches, coachId, athleteSchoolId);
+}
+
+export function releaseMilestoneAllowed(
+  campaignId: string,
+  milestoneId: string,
+  escrowStatus: string,
+  heldCents: number,
+): boolean {
+  if (escrowStatus === "RELEASED" || heldCents <= 0) return false;
+  return milestoneId === `${campaignId}-pending`;
 }
 
 export function athleteCoachBound(
