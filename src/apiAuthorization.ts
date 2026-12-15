@@ -284,6 +284,7 @@ export function csvImportDecision(
     const foreignCoach = coaches.some((coach) => !schoolClaimsMatch(coach.schoolId, tenantSchoolId));
     if (foreignProgram || foreignCoach) return { ok: false, error: "TENANT_MISMATCH" };
   }
+  if (programs.length === 0 && coaches.length === 0) return { ok: false, error: "CSV_EMPTY" };
   const trusted = new Set(
     existing.filter((program) => program.dataSource === "cfbd" || program.dataSource === "sidearm_scrape").map((program) => program.id),
   );
@@ -334,6 +335,47 @@ export function clearanceCoachAllowed(
 ): boolean {
   if (!schoolId || !coachId) return false;
   return coaches.some((coach) => coach.coachId === coachId && schoolClaimsMatch(coach.schoolId, schoolId));
+}
+
+/** Coach callers attribute clearance to their JWT user id. Officers must name a directory coach on the caller school. */
+export function clearanceAttribution(
+  role: string | null,
+  userId: string | null,
+  requestedCoachId: string,
+  coaches: readonly { coachId: string; schoolId: string }[],
+  schoolId: string | null,
+): { ok: boolean; coachId: string } {
+  const normalized = parseGatewayStaffRole(role);
+  if (!userId || !schoolId || !requestedCoachId) return { ok: false, coachId: "" };
+  if (normalized === "HEAD_COACH_GM" || normalized === "POSITION_COACH") {
+    if (requestedCoachId !== userId) return { ok: false, coachId: "" };
+    return { ok: true, coachId: userId };
+  }
+  if (normalized === "COMPLIANCE_OFFICER") {
+    if (!clearanceCoachAllowed(coaches, requestedCoachId, schoolId)) return { ok: false, coachId: "" };
+    return { ok: true, coachId: requestedCoachId };
+  }
+  return { ok: false, coachId: "" };
+}
+
+export function namespaceCsvCoachId(tenantSchoolId: string, coachId: string): string {
+  const tenant = normalizeSchoolClaim(tenantSchoolId) ?? tenantSchoolId.trim();
+  const bare = coachId.trim();
+  if (!tenant || !bare) return "";
+  if (bare.startsWith(`${tenant}:`)) return bare;
+  return `${tenant}:${bare}`;
+}
+
+export function csvCoachPublishAllowed(dataSource: string | null | undefined): boolean {
+  return dataSource === "sidearm_scrape" || dataSource === "cfbd";
+}
+
+export function webhookFundingAllowed(escrowStatus: string): boolean {
+  return escrowStatus === "AWAITING_FUNDING" || escrowStatus === "FUNDED";
+}
+
+export function escrowPersistAccepted(persistOk: boolean): boolean {
+  return persistOk;
 }
 
 const RELEASABLE_ESCROW_STATUSES = new Set(["FUNDED"]);

@@ -59,8 +59,13 @@ import {
   csvImportDecision,
   directorySnapshotForTenant,
   clearanceCoachAllowed,
+  clearanceAttribution,
   athleteMessageCoachAllowed,
   releaseMilestoneAllowed,
+  namespaceCsvCoachId,
+  csvCoachPublishAllowed,
+  webhookFundingAllowed,
+  escrowPersistAccepted,
 } from "./src/apiAuthorization";
 import {
   listParentConsentAttestations,
@@ -71,6 +76,9 @@ import {
   isDirectoryPostgresConfigured,
   persistCoachesToPostgres,
   persistProgramsToPostgres,
+  persistTrustedDirectoryLocks,
+  listTrustedDirectoryLocks,
+  listDirectoryCoaches,
 } from "./src/lib/directoryPersist";
 import {
   fetchBioscanTelemetry,
@@ -86,6 +94,8 @@ import {
   listEscrowCampaigns,
   persistEscrowCampaign,
   claimEscrowRelease,
+  claimStripeEvent,
+  persistEscrowAudit,
   type EscrowCampaignRecord,
 } from "./src/lib/escrowPersist";
 import { isServiceRoleConfigured } from "./src/lib/supabaseAdmin";
@@ -177,9 +187,29 @@ async function athleteSchoolIdFor(athleteId: string): Promise<string | null> {
   return fromConsent;
 }
 
-async function rememberAthleteSchool(athleteId: string, schoolId: string): Promise<void> {
+async function rememberAthleteSchool(athleteId: string, schoolId: string): Promise<boolean> {
+  const persisted = await persistAthleteSchoolBinding(athleteId, schoolId);
+  if (!escrowPersistAccepted(persisted.ok) && process.env.NODE_ENV === "production") return false;
+  if (!persisted.ok && isServiceRoleConfigured()) return false;
   ATHLETE_SCHOOL_DB.set(athleteId, schoolId);
-  await persistAthleteSchoolBinding(athleteId, schoolId);
+  return true;
+}
+
+async function directoryCoachesForBind(): Promise<{ coachId: string; schoolId: string }[]> {
+  const remote = await listDirectoryCoaches();
+  if (!remote.ok) return [];
+  const merged = [...COLLEGE_COACHES_DB.map((coach) => ({ coachId: coach.coachId, schoolId: coach.schoolId })), ...remote.coaches];
+  return merged;
+}
+
+async function trustedLocksForImport(): Promise<{ ok: boolean; locks: { id: string; dataSource: string }[] }> {
+  const remote = await listTrustedDirectoryLocks();
+  if (!remote.ok) return { ok: false, locks: [] };
+  const locks = [
+    ...PROGRAM_DIRECTORY_DB.map((program) => ({ id: program.id, dataSource: program.dataSource })),
+    ...remote.locks,
+  ];
+  return { ok: true, locks };
 }
 
 interface BioscanSocketClient {
@@ -466,6 +496,10 @@ app.post("/api/v1/admin/sync-cfbd", adminRateLimit, async (_req, res) => {
   try {
     const result = await syncCfbdTeams();
     const postgres = await upsertPrograms(result.programs);
+    const locks = await persistTrustedDirectoryLocks(result.programs.map((program) => ({ id: program.id, dataSource: "cfbd" })));
+    if (isServiceRoleConfigured() && !locks.ok) {
+      return res.status(503).json({ error: "TRUSTED_LOCK_NOT_PERSISTED", message: "CFBD sync did not persist the trusted directory lock." });
+    }
     return res.status(200).json({
       ...result,
       programsUpserted: result.count,
@@ -504,6 +538,10 @@ app.post("/api/v1/admin/scrape-sidearm", adminRateLimit, async (req, res) => {
       }
       const coaches = await scrapeSidearmDirectory(schoolId, directoryUrl);
       const postgres = await upsertCoaches(coaches);
+      const locks = await persistTrustedDirectoryLocks([{ id: schoolId, dataSource: "sidearm_scrape" }]);
+      if (isServiceRoleConfigured() && !locks.ok) {
+        return res.status(503).json({ error: "TRUSTED_LOCK_NOT_PERSISTED", message: "Sidearm scrape did not persist the trusted directory lock." });
+      }
       return res.status(200).json({
         status: "success",
         count: coaches.length,
@@ -572,28 +610,45 @@ app.post("/api/v1/admin/import-schools-csv", adminRateLimit, requireGatewayRoles
 
     const caller = req as import("./src/serverSecurity").AuthenticatedApiRequest;
     const tenantSchoolId = caller.gatewaySchoolId ?? null;
-    const programs = caller.gatewayOps === true || !tenantSchoolId
-      ? result.programs
-      : result.programs.map((program) => ({ ...program, id: tenantSchoolId }));
+    const programs = result.programs;
     const coaches = caller.gatewayOps === true || !tenantSchoolId
       ? result.coaches
-      : result.coaches.map((coach) => ({ ...coach, schoolId: tenantSchoolId }));
+      : result.coaches.map((coach) => ({
+          ...coach,
+          coachId: namespaceCsvCoachId(tenantSchoolId, coach.coachId),
+        }));
+    const trusted = await trustedLocksForImport();
+    if (!trusted.ok) {
+      return res.status(503).json({
+        error: "TRUSTED_LOCK_UNAVAILABLE",
+        message: "Trusted directory locks could not be read. CSV import stayed closed.",
+      });
+    }
     const csvDecision = csvImportDecision(
       programs,
       coaches,
-      PROGRAM_DIRECTORY_DB,
+      trusted.locks,
       tenantSchoolId,
       caller.gatewayOps === true,
     );
     if (!csvDecision.ok) {
       return res.status(403).json({
         error: csvDecision.error,
-        message: "CSV import is limited to the caller tenant and cannot overwrite trusted program bindings.",
+        message: "CSV import rejects foreign rows and cannot overwrite trusted program bindings.",
       });
     }
 
     const schoolsPostgres = await upsertPrograms(programs);
-    const coachesPostgres = await upsertCoaches(coaches);
+    const publishCoaches = coaches.filter(() => csvCoachPublishAllowed("csv_bulk"));
+    const coachesPostgres = publishCoaches.length === 0
+      ? { ok: true, upserted: 0 }
+      : await upsertCoaches(publishCoaches);
+    for (const coach of coaches) {
+      const idx = COLLEGE_COACHES_DB.findIndex((row) => row.coachId === coach.coachId);
+      const redacted = { ...coach, email: null, officePhone: null };
+      if (idx >= 0) COLLEGE_COACHES_DB[idx] = redacted;
+      else COLLEGE_COACHES_DB.push(redacted);
+    }
 
     return res.status(200).json({
       status: "CSV_IMPORT_COMPLETE",
@@ -699,7 +754,8 @@ app.post("/api/messages/send", mutateRateLimit, async (req, res) => {
   const callerRole = parseGatewayStaffRole(caller.gatewayRole);
   if (callerRole === "ATHLETE_RECRUIT") {
     const athleteSchool = (await athleteSchoolIdFor(recruit_id)) ?? caller.gatewaySchoolId ?? null;
-    if (!athleteMessageCoachAllowed(COLLEGE_COACHES_DB, coach_id, athleteSchool)) {
+    const boundCoaches = await directoryCoachesForBind();
+    if (!athleteMessageCoachAllowed(boundCoaches, coach_id, athleteSchool)) {
       return res.status(403).json({
         error: "COACH_UNBOUND",
         message: "Athlete messages require a coach bound to the caller school.",
@@ -799,10 +855,12 @@ app.post("/api/v1/compliance/messaging-clearance", mutateRateLimit, async (req, 
       message: "schoolId, coachId, and athleteId are required.",
     });
   }
-  if (!clearanceCoachAllowed(COLLEGE_COACHES_DB, coachId, schoolId)) {
+  const boundCoaches = await directoryCoachesForBind();
+  const attribution = clearanceAttribution(caller.gatewayRole ?? null, caller.gatewayUserId ?? null, coachId, boundCoaches, schoolId);
+  if (!attribution.ok) {
     return res.status(403).json({
       error: "COACH_UNBOUND",
-      message: "Clearance coachId must belong to the caller school.",
+      message: "Clearance attribution must match the authenticated coach or a directory coach on the caller school.",
     });
   }
   if (facts.athleteAge === null) {
@@ -821,7 +879,7 @@ app.post("/api/v1/compliance/messaging-clearance", mutateRateLimit, async (req, 
 
   const evaluation = await executeAndLogComplianceGate({
     schoolId,
-    coachId,
+    coachId: attribution.coachId,
     athleteId,
     athleteAge: facts.athleteAge,
     hasParentalConsent: facts.hasParentalConsent,
@@ -1069,8 +1127,18 @@ app.post("/api/v1/compliance/parent-consent", mutateRateLimit, async (req, res) 
       });
     }
     const boundAthleteId = athleteRequest && caller.gatewayUserId ? caller.gatewayUserId : athleteId;
-    const athleteSchool = (await athleteSchoolIdFor(boundAthleteId)) ?? (athleteRequest ? caller.gatewaySchoolId ?? null : null);
-    if (!consentWriteAllowed(callerRole, boundAthleteId, caller.gatewayUserId ?? null, caller.gatewaySchoolId ?? null, athleteSchool)) {
+    let athleteSchool = await athleteSchoolIdFor(boundAthleteId);
+    if (!athleteSchool && caller.gatewaySchoolId && (officerRequest || athleteRequest)) {
+      const bound = await rememberAthleteSchool(boundAthleteId, caller.gatewaySchoolId);
+      if (!bound) {
+        return res.status(503).json({
+          error: "ATHLETE_SCHOOL_NOT_PERSISTED",
+          message: "Athlete school binding was not persisted before consent.",
+        });
+      }
+      athleteSchool = caller.gatewaySchoolId;
+    }
+    if (!athleteSchool || !consentWriteAllowed(callerRole, boundAthleteId, caller.gatewayUserId ?? null, caller.gatewaySchoolId ?? null, athleteSchool)) {
       return res.status(403).json({
         error: "CONSENT_TENANT_MISMATCH",
         message: "Consent can be recorded only for an athlete in the caller school.",
@@ -1093,7 +1161,13 @@ app.post("/api/v1/compliance/parent-consent", mutateRateLimit, async (req, res) 
       timestamp: new Date().toISOString(),
     };
     if (caller.gatewaySchoolId) {
-      await rememberAthleteSchool(record.athleteId, caller.gatewaySchoolId);
+      const bound = await rememberAthleteSchool(record.athleteId, caller.gatewaySchoolId);
+      if (!bound) {
+        return res.status(503).json({
+          error: "ATHLETE_SCHOOL_NOT_PERSISTED",
+          message: "Athlete school binding was not persisted before consent.",
+        });
+      }
     }
 
     const postgres = await persistParentConsentAttestation({
@@ -1439,8 +1513,17 @@ app.post("/api/v1/rallysafe/campaigns", mutateRateLimit, async (req, res) => {
     schoolId: (req as import("./src/serverSecurity").AuthenticatedApiRequest).gatewaySchoolId ?? undefined,
   };
 
-  ESCROW_CAMPAIGNS_DB.push(newCampaign);
   const postgres = await persistEscrowCampaign(newCampaign as EscrowCampaignRecord);
+  if (!escrowPersistAccepted(postgres.ok)) {
+    return res.status(503).json({
+      error: "ESCROW_NOT_PERSISTED",
+      message: "Escrow campaign was not persisted.",
+      campaignId,
+      postgresConfigured: isServiceRoleConfigured(),
+      postgres,
+    });
+  }
+  ESCROW_CAMPAIGNS_DB.push(newCampaign);
 
   console.log(
     `[RallySafe FinTech] Campaign ${campaignId} created PENDING (CSC NIL Go). Sponsor ${sponsorId} ($${(amountUsd / 100).toFixed(2)})`
@@ -1577,15 +1660,13 @@ app.post("/api/v1/rallysafe/campaigns/:campaignId/release", mutateRateLimit, asy
   try {
   const stripeTransferId = `tr_mock_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
   const nextDisbursed = (campaign.disbursedCents ?? 0) + held;
-  const postgres = isServiceRoleConfigured()
-    ? await claimEscrowRelease({
+  const postgres = await claimEscrowRelease({
         ...(campaign as EscrowCampaignRecord),
         disbursedCents: nextDisbursed,
-        heldCents: 0,
+        heldCents: held,
         escrowStatus: "RELEASED",
-      })
-    : { ok: process.env.NODE_ENV !== "production", upserted: 0, error: "SUPABASE_SERVICE_ROLE_KEY unset — escrow release was not persisted." };
-  if (!postgres.ok) {
+      });
+  if (!escrowPersistAccepted(postgres.ok)) {
     return res.status(postgres.error === "ESCROW_RELEASE_CONFLICT" ? 409 : 503).json({
       error: postgres.error === "ESCROW_RELEASE_CONFLICT" ? "ESCROW_RELEASE_CONFLICT" : "ESCROW_NOT_PERSISTED",
       message: "Escrow release was not persisted. The campaign stays unreleased.",
@@ -1614,15 +1695,31 @@ app.post("/api/v1/rallysafe/campaigns/:campaignId/release", mutateRateLimit, asy
     timestamp: new Date().toISOString(),
     status: "RELEASED",
     clearinghouseStatus: campaign.clearinghouseStatus,
+    transferKind: "mock",
   };
+  const auditPersist = await persistEscrowAudit({
+    campaignId,
+    milestoneId,
+    officerId,
+    transferId: stripeTransferId,
+    schoolId: campaign.schoolId ?? callerSchool,
+  });
+  if (!auditPersist.ok) {
+    return res.status(503).json({
+      error: "ESCROW_AUDIT_NOT_PERSISTED",
+      message: "Escrow release audit was not persisted.",
+      campaignId,
+    });
+  }
 
   console.log(
-    `[RallySafe FinTech] Escrow funds released for campaign ${campaignId} via ${stripeTransferId} (CSC CLEARED + HMAC)`,
+    `[RallySafe FinTech] Mock transfer recorded for campaign ${campaignId} via ${stripeTransferId}. This is not a Stripe Transfer.`,
   );
 
   return res.status(200).json({
     status: "RELEASED",
-    message: "Funds released via Stripe Transfer after CSC CLEARED + HMAC milestone verification.",
+    message: "Mock transfer recorded after CSC CLEARED and milestone checks. This is not a Stripe Transfer.",
+    transferKind: "mock",
     campaignId,
     milestoneId,
     stripeTransferId,
@@ -1654,19 +1751,49 @@ app.post("/api/v1/rallysafe/webhooks/stripe", verifyStripeWebhook, async (req, r
     typeof data?.object?.metadata?.campaignId === "string"
       ? data.object.metadata.campaignId
       : undefined;
+  const fromPg = await listEscrowCampaigns();
   const campaign = campaignId
-    ? ESCROW_CAMPAIGNS_DB.find((c) => c.campaignId === campaignId || c.id === campaignId)
+    ? (fromPg.find((c) => c.campaignId === campaignId || c.id === campaignId)
+      ?? ESCROW_CAMPAIGNS_DB.find((c) => c.campaignId === campaignId || c.id === campaignId))
     : undefined;
+
+  const claimed = await claimStripeEvent(id);
+  if (!claimed.ok && claimed.error === "STRIPE_EVENT_REPLAY") {
+    return res.status(200).json({
+      verified,
+      received: true,
+      event_id: id,
+      type,
+      outcome: "REPLAY_IGNORED",
+      processed_at: new Date().toISOString(),
+    });
+  }
+  if (!claimed.ok) {
+    return res.status(503).json({
+      error: "WEBHOOK_EVENT_NOT_PERSISTED",
+      message: "Stripe webhook event was not persisted.",
+      event_id: id,
+    });
+  }
 
   let eventOutcome = "PROCESSED";
 
   switch (type) {
     case "payment_intent.succeeded":
       eventOutcome = "ESCROW_FUNDED_SUCCESS";
-      if (verified && campaign) {
+      if (verified && campaign && webhookFundingAllowed(campaign.escrowStatus)) {
         campaign.stripeMilestoneVerified = true;
         campaign.escrowStatus = "FUNDED";
-        await persistEscrowCampaign(campaign as EscrowCampaignRecord);
+        const funded = await persistEscrowCampaign(campaign as EscrowCampaignRecord);
+        if (!funded.ok) {
+          return res.status(503).json({
+            error: "ESCROW_NOT_PERSISTED",
+            message: "Webhook funding was not persisted.",
+            event_id: id,
+          });
+        }
+      } else if (verified && campaign && !webhookFundingAllowed(campaign.escrowStatus)) {
+        eventOutcome = "ESCROW_STATE_GUARD";
       }
       console.log(
         `[Stripe Webhook] Escrow funded for PaymentIntent ${data?.object?.id || id} hmac=${verified}`
@@ -1676,9 +1803,16 @@ app.post("/api/v1/rallysafe/webhooks/stripe", verifyStripeWebhook, async (req, r
     case "checkout.session.completed":
     case "transfer.created":
       eventOutcome = verified ? "MILESTONE_HMAC_VERIFIED" : "MILESTONE_HMAC_MISSING";
-      if (verified && campaign) {
+      if (verified && campaign && webhookFundingAllowed(campaign.escrowStatus)) {
         campaign.stripeMilestoneVerified = true;
-        await persistEscrowCampaign(campaign as EscrowCampaignRecord);
+        const marked = await persistEscrowCampaign(campaign as EscrowCampaignRecord);
+        if (!marked.ok) {
+          return res.status(503).json({
+            error: "ESCROW_NOT_PERSISTED",
+            message: "Webhook milestone was not persisted.",
+            event_id: id,
+          });
+        }
       }
       break;
 
@@ -1833,7 +1967,12 @@ async function startServer() {
         return;
       }
 
-      const verified = await verifySupabaseAccessToken(protocolToken);
+      const verified = await Promise.race([
+        verifySupabaseAccessToken(protocolToken),
+        new Promise<{ ok: false; reason: "invalid" }>((resolve) => {
+          setTimeout(() => resolve({ ok: false, reason: "invalid" }), 4000);
+        }),
+      ]);
       const athleteId = requestUrl.pathname.split("/").filter(Boolean).at(-1) ?? "";
       const decision = authorizeBioscanUpgrade({
         pathname: requestUrl.pathname,
@@ -1961,7 +2100,11 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error("Fatal server startup error:", err);
-  process.exit(1);
-});
+export { app };
+
+if (process.env.GRIDIRON_NO_LISTEN !== "1") {
+  startServer().catch((err) => {
+    console.error("Fatal server startup error:", err);
+    process.exit(1);
+  });
+}

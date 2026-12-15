@@ -73,6 +73,48 @@ export async function persistProgramsToPostgres(
   return { ok: true, upserted: rows.length };
 }
 
+export async function listDirectoryCoaches(): Promise<{ ok: boolean; coaches: { coachId: string; schoolId: string }[]; error?: string }> {
+  const client = getServiceRoleClient();
+  if (!client) return { ok: true, coaches: [] };
+  const { data, error } = await client.from("college_coaches").select("coach_id, school_id");
+  if (error) return { ok: false, coaches: [], error: error.message };
+  const coaches = (data ?? [])
+    .filter((row) => typeof row.coach_id === "string" && typeof row.school_id === "string")
+    .map((row) => ({ coachId: String(row.coach_id), schoolId: String(row.school_id) }));
+  return { ok: true, coaches };
+}
+
+export async function listTrustedDirectoryLocks(): Promise<{ ok: boolean; locks: { id: string; dataSource: string }[]; error?: string }> {
+  const client = getServiceRoleClient();
+  if (!client) return { ok: true, locks: [] };
+  const { data, error } = await client.from("directory_trusted_locks").select("school_id, data_source");
+  if (error) return { ok: false, locks: [], error: error.message };
+  const locks = (data ?? [])
+    .filter((row) => typeof row.school_id === "string" && typeof row.data_source === "string")
+    .map((row) => ({ id: String(row.school_id), dataSource: String(row.data_source) }));
+  return { ok: true, locks };
+}
+
+export async function persistTrustedDirectoryLocks(
+  locks: readonly { id: string; dataSource: string }[],
+): Promise<DirectoryPersistResult> {
+  const client = getServiceRoleClient();
+  if (!client) {
+    return { ok: false, upserted: 0, error: "SUPABASE_SERVICE_ROLE_KEY unset — trusted lock RAM only." };
+  }
+  if (locks.length === 0) return { ok: true, upserted: 0 };
+  const { error } = await client.from("directory_trusted_locks").upsert(
+    locks.map((lock) => ({
+      school_id: lock.id,
+      data_source: lock.dataSource,
+      updated_at: new Date().toISOString(),
+    })),
+    { onConflict: "school_id" },
+  );
+  if (error) return { ok: false, upserted: 0, error: error.message };
+  return { ok: true, upserted: locks.length };
+}
+
 export async function persistCoachesToPostgres(
   coaches: DatabaseCoach[],
 ): Promise<DirectoryPersistResult> {

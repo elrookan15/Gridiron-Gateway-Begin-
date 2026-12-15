@@ -226,6 +226,20 @@ export function verifyStripeWebhook(req: Request, res: Response, next: NextFunct
 /** Simple fixed-window rate limiter keyed by IP + route. */
 const RATE_LIMIT_KEY_CAP = 5000;
 
+/** Trust X-Forwarded-For only when TRUST_PROXY=1. Otherwise the socket address is the limiter key. */
+export function limiterClientKey(
+  remoteAddress: string | null | undefined,
+  forwardedFor: string | null | undefined,
+  trustProxy: boolean,
+): string {
+  if (trustProxy && forwardedFor) {
+    const first = forwardedFor.split(",")[0]?.trim();
+    if (first) return first;
+  }
+  const remote = (remoteAddress ?? "").trim();
+  return remote || "unknown";
+}
+
 function pruneRateLimitMap(hits: Map<string, number[]>, windowStart: number): void {
   for (const [key, stamps] of hits) {
     const recent = stamps.filter((stamp) => stamp > windowStart);
@@ -238,7 +252,8 @@ export function createRateLimiter(options: { windowMs: number; max: number; name
   const hits = new Map<string, number[]>();
 
   return (req: Request, res: Response, next: NextFunction): void => {
-    const key = `${options.name}:${req.ip || "unknown"}`;
+    const forwarded = typeof req.headers["x-forwarded-for"] === "string" ? req.headers["x-forwarded-for"] : null;
+    const key = `${options.name}:${limiterClientKey(req.socket.remoteAddress, forwarded, process.env.TRUST_PROXY === "1")}`;
     const now = Date.now();
     const windowStart = now - options.windowMs;
     pruneRateLimitMap(hits, windowStart);

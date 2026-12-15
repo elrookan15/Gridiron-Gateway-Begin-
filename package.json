@@ -39,7 +39,7 @@
     "ingest:monthly": "tsx scripts/ingestion/runMonthlyPipeline.ts",
     "ops:stamp-coach-claims": "tsx scripts/ops/stampCoachClaims.ts",
     "test:demo-mode": "VITE_DEMO_MODE=true tsx src/demoModeTestSuite.ts",
-    "test:spa-express-auth": "tsx src/spaExpressAuthTestSuite.ts && tsx src/spaExpressAuthzTestSuite.ts",
+    "test:spa-express-auth": "tsx src/spaExpressAuthTestSuite.ts && tsx src/spaExpressAuthzTestSuite.ts && tsx src/spaExpressBehaviorTestSuite.ts",
     "ops:create-test-users": "tsx scripts/ops/createTestUsers.ts"
   },
   "dependencies": {

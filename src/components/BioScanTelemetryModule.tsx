@@ -113,6 +113,9 @@ export const BioScanTelemetryModule: React.FC = () => {
             <p className="text-xs text-slate-300 mt-1 max-w-2xl">
               Syncs continuous in-game physical outputs, Catapult Vector GPS sprint velocities, acceleration rates, and physiological recovery scores.
             </p>
+            <p className="text-xs font-bold uppercase tracking-wider text-orange-300 mt-1">
+              Fixture telemetry — not a live wearable reading
+            </p>
           </div>
 
           <button

@@ -24,6 +24,11 @@ import {
   csvImportDecision,
   directorySnapshotForTenant,
   clearanceCoachAllowed,
+  clearanceAttribution,
+  namespaceCsvCoachId,
+  csvCoachPublishAllowed,
+  webhookFundingAllowed,
+  escrowPersistAccepted,
   athleteMessageCoachAllowed,
   releaseMilestoneAllowed,
   schoolClaimsMatch,
@@ -32,6 +37,7 @@ import {
   apiAuthGate,
   requireApiAuth,
   createRateLimiter,
+  limiterClientKey,
   createSocketRateLimiter,
   setAccessTokenVerifierForTests,
   type AuthenticatedApiRequest,
@@ -498,7 +504,7 @@ async function main(): Promise<void> {
       return this;
     },
   } as unknown as Response;
-  const limitReq = { ip: "203.0.113.8" } as Request;
+  const limitReq = { ip: "198.51.100.9", socket: { remoteAddress: "203.0.113.8" }, headers: { "x-forwarded-for": "198.51.100.9" } } as unknown as Request;
   limiter(limitReq, limitRes, () => {
     limitedNext += 1;
   });
@@ -724,9 +730,34 @@ async function main(): Promise<void> {
   check("telemetry broadcast does not invent a speed", !serverSource.includes("maxVelocity || 22.8") && !serverSource.includes("load || 512.0"));
   check("athlete school bindings are read after restart", serverSource.includes("athleteSchoolIdFor(") && serverSource.includes("fetchAthleteSchoolBinding"));
   check("laser entries stay on the caller school", serverSource.includes("schoolClaimsMatch(entry.schoolId"));
-  check("tenant CSV rows bind to the caller school claim", serverSource.includes("id: tenantSchoolId"));
+  check(
+    "foreign CSV rows are rejected before any tenant rewrite",
+    csvImportDecision([{ id: "csv-juco-other" }], [{ schoolId: "csv-juco-other" }], [], "cfbd-1", false).error === "TENANT_MISMATCH",
+  );
+  check(
+    "coach clearance attributes the JWT user and officers stay directory-bound",
+    clearanceAttribution("HEAD_COACH_GM", "coach-user", "coach-user", [], "cfbd-1").ok &&
+      !clearanceAttribution("HEAD_COACH_GM", "coach-user", "other-coach", [], "cfbd-1").ok &&
+      !clearanceAttribution("COMPLIANCE_OFFICER", "officer-1", "coach-user", [], "cfbd-1").ok &&
+      clearanceAttribution("COMPLIANCE_OFFICER", "officer-1", "dir-coach", [{ coachId: "dir-coach", schoolId: "cfbd-1" }], "cfbd-1").coachId === "dir-coach",
+  );
+  check("CSV coach ids are tenant-namespaced", namespaceCsvCoachId("cfbd-1", "csv-coach-a") === "cfbd-1:csv-coach-a");
+  check("CSV contacts are not published to the public coach table", !csvCoachPublishAllowed("csv_bulk") && csvCoachPublishAllowed("sidearm_scrape"));
+  check("released campaigns cannot be re-funded by webhook", !webhookFundingAllowed("RELEASED") && webhookFundingAllowed("AWAITING_FUNDING"));
+  check("unpersisted escrow writes are not accepted", !escrowPersistAccepted(false) && escrowPersistAccepted(true));
+  check(
+    "limiter ignores forwarded addresses unless the proxy is trusted",
+    limiterClientKey("203.0.113.8", "198.51.100.9", false) === "203.0.113.8" &&
+      limiterClientKey("203.0.113.8", "198.51.100.9", true) === "198.51.100.9",
+  );
   const limiterSource = await import("node:fs").then((fs) => fs.readFileSync(new URL("./serverSecurity.ts", import.meta.url), "utf8"));
-  check("limiter eviction does not drop an active key to admit a new one", limiterSource.includes("if (recent.length === 0) hits.delete(key)") && limiterSource.includes("hits.size >= RATE_LIMIT_KEY_CAP"));
+  const evictLimiter = createRateLimiter({ windowMs: 60_000, max: 1, name: "evict-test" });
+  let evictNext = 0;
+  const evictRes = { status() { return this; }, json() { return this; } } as unknown as Response;
+  const activeReq = { socket: { remoteAddress: "203.0.113.10" }, headers: {} } as unknown as Request;
+  evictLimiter(activeReq, evictRes, () => { evictNext += 1; });
+  evictLimiter(activeReq, evictRes, () => { evictNext += 1; });
+  check("active limiter key stays limited after a later request", evictNext === 1 && limiterSource.includes("hits.size >= RATE_LIMIT_KEY_CAP"));
   const jwtSource = await import("node:fs").then((fs) => fs.readFileSync(new URL("./lib/supabaseJwt.ts", import.meta.url), "utf8"));
   check("JWT school claim normalizes app_metadata.school_id", jwtSource.includes("normalizeJwtSchoolId") && jwtSource.includes("app_metadata?.school_id"));
   const opsDoc = await import("node:fs").then((fs) => fs.readFileSync(new URL("../docs/live-supabase-ops.md", import.meta.url), "utf8"));

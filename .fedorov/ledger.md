@@ -21,6 +21,7 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 | 2026-12-15 | Messaging, sockets, and audit still trusted client tenant claims | security | integration | Active |
 | 2026-12-15 | Express tenant reads and writes crossed schools | security | integration | Active |
 | 2026-12-15 | Express escrow, clearance, and tenant claims failed open | security | integration | Active |
+| 2026-12-15 | CSV rewrite, RAM escrow, and forgeable clearance attribution | security | integration | Active |
 
 ## Entries
 
@@ -234,3 +235,18 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Recurrence Count: 1
 - Status: Active
 - Audit: 2026-12-15, Jonathan, NACHO round-4. Do not merge. Do not apply live.
+
+## [2026-12-15] CSV rewrite, RAM escrow, and forgeable clearance attribution
+
+- Category: security
+- Persona: integration
+- File(s): `server.ts`, `src/apiAuthorization.ts`, `src/serverSecurity.ts`, `src/lib/directoryPersist.ts`, `src/lib/escrowPersist.ts`, `src/lib/telemetryPersist.ts`, `supabase/migrations/20261215030000_parent_consent_attestations.sql`, `src/spaExpressBehaviorTestSuite.ts`, `docs/live-supabase-ops.md`
+- Root Cause: CSV import rewrote foreign program ids onto the caller tenant. Coach ids were global slugs, and invented CSV coaches were upserted into publicly readable `college_coaches`. Trusted locks, escrow funding, webhook dedupe, and audit rows lived in RAM. Escrow create returned 201 when persist failed. A missing `NODE_ENV` synthesized RELEASED. Clearance accepted a body coach id that was not the JWT user. Laser rows were not bound to athlete and school.
+- Patch: Reject foreign CSV rows. Namespace coach ids to the caller tenant. Persist trusted locks and stop publishing CSV coaches. Fail escrow create, release, and webhook when persist fails. Dedupe Stripe events, refuse to re-fund RELEASED, and include held cents, amount, clearinghouse, Stripe verification, and school in the release claim. Remove the synthetic RELEASED path. Bind coach clearance to the JWT user. Persist laser athlete and school. Bind consent after the athlete school is stored. Ignore untrusted proxy headers. Label fixture BioScan telemetry.
+- Red Test: At `d6b64f0`, `csvImportDecision` accepted a rewritten foreign row, `namespaceCsvCoachId` did not exist, and escrow create pushed a RAM campaign after a failed persist.
+- Green Test: `npx tsc --noEmit` exited 0. `npm run test:spa-express-auth` passed, including the in-process HTTP checks for foreign CSV 403, unpublished invented coach, escrow 503, webhook refusal, and forged clearance coach id.
+- Regression Guard: `test:spa-express-auth` in CI, including `spaExpressBehaviorTestSuite.ts`.
+- Residual Risk: `20261215030000_parent_consent_attestations.sql` was not applied. Hosted persist, live JWT claims, and Stripe signature replay are UNVERIFIED. Several authz checks still read source text.
+- Recurrence Count: 1
+- Status: Active
+- Audit: 2026-12-15, Jonathan, NACHO round-5. Do not merge. Do not apply live.

@@ -126,12 +126,53 @@ export async function claimEscrowRelease(
     })
     .eq("campaign_id", campaign.campaignId)
     .eq("escrow_status", "FUNDED")
+    .eq("held_cents", campaign.heldCents ?? 0)
+    .eq("amount_usd_cents", campaign.amountUsdCents)
+    .eq("clearinghouse_status", "CLEARED")
+    .eq("stripe_milestone_verified", true)
+    .eq("school_id", campaign.schoolId ?? "")
     .gt("held_cents", 0)
     .select("campaign_id");
   if (error) return { ok: false, upserted: 0, error: error.message };
   if (!data || data.length !== 1) {
     return { ok: false, upserted: 0, error: "ESCROW_RELEASE_CONFLICT" };
   }
+  return { ok: true, upserted: 1 };
+}
+
+export async function claimStripeEvent(eventId: string): Promise<PersistResult> {
+  const client = getServiceRoleClient();
+  if (!client) {
+    return { ok: false, upserted: 0, error: "SUPABASE_SERVICE_ROLE_KEY unset — webhook event was not persisted." };
+  }
+  const { error } = await client.from("rallysafe_stripe_events").insert({ event_id: eventId });
+  if (error) {
+    const duplicate = error.code === "23505" || /duplicate|unique/i.test(error.message);
+    return { ok: false, upserted: 0, error: duplicate ? "STRIPE_EVENT_REPLAY" : error.message };
+  }
+  return { ok: true, upserted: 1 };
+}
+
+export async function persistEscrowAudit(entry: {
+  campaignId: string;
+  milestoneId: string;
+  officerId: string;
+  transferId: string;
+  schoolId: string | null;
+}): Promise<PersistResult> {
+  const client = getServiceRoleClient();
+  if (!client) {
+    return { ok: false, upserted: 0, error: "SUPABASE_SERVICE_ROLE_KEY unset — escrow audit was not persisted." };
+  }
+  const { error } = await client.from("rallysafe_escrow_audit").insert({
+    campaign_id: entry.campaignId,
+    milestone_id: entry.milestoneId,
+    officer_id: entry.officerId,
+    transfer_id: entry.transferId,
+    school_id: entry.schoolId,
+    status: "RELEASED",
+  });
+  if (error) return { ok: false, upserted: 0, error: error.message };
   return { ok: true, upserted: 1 };
 }
 

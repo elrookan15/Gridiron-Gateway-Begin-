@@ -29,3 +29,36 @@ CREATE TABLE IF NOT EXISTS public.athlete_school_bindings (
 );
 
 ALTER TABLE public.athlete_school_bindings ENABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS public.directory_trusted_locks (
+  school_id TEXT PRIMARY KEY,
+  data_source TEXT NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+ALTER TABLE public.directory_trusted_locks ENABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS public.rallysafe_stripe_events (
+  event_id TEXT PRIMARY KEY,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+ALTER TABLE public.rallysafe_stripe_events ENABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS public.rallysafe_escrow_audit (
+  id BIGSERIAL PRIMARY KEY,
+  campaign_id TEXT NOT NULL,
+  milestone_id TEXT NOT NULL,
+  officer_id TEXT NOT NULL,
+  transfer_id TEXT NOT NULL,
+  school_id TEXT,
+  status TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+ALTER TABLE public.rallysafe_escrow_audit ENABLE ROW LEVEL SECURITY;
+
+DO $$
+BEGIN
+  IF to_regclass('public.combine_laser_entries') IS NOT NULL THEN
+    ALTER TABLE public.combine_laser_entries ADD COLUMN IF NOT EXISTS athlete_id TEXT;
+    ALTER TABLE public.combine_laser_entries ADD COLUMN IF NOT EXISTS school_id TEXT;
+  END IF;
+END $$;
