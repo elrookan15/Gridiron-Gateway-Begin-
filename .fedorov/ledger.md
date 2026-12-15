@@ -26,6 +26,7 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 | 2026-12-15 | Webhook success recorded unapplied Stripe events and consent revoke crossed schools | security | integration | Active |
 | 2026-12-15 | Claim without lease, Date.now campaign ids, and fixture-dead messaging | security | integration | Active |
 | 2026-12-15 | Schools locks ignored, FBS-only periods, unbound transfer.created | security | integration | Active |
+| 2026-12-15 | CSV schools self-lock, lock-id bypass, stale consent age, unfunded transfer terminal | security | integration | Active |
 
 ## Entries
 
@@ -313,3 +314,18 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Recurrence Count: 1
 - Status: Active
 - Audit: 2026-12-15, Jonathan, NACHO round-9. Do not merge. Do not apply live.
+
+## [2026-12-15] CSV schools self-lock, lock-id bypass, stale consent age, unfunded transfer terminal
+
+- Category: security
+- Persona: integration
+- File(s): `src/apiAuthorization.ts`, `src/lib/directoryPersist.ts`, `server.ts`, `src/spaExpressAuthzTestSuite.ts`, `src/stripeWebhookPostgresTestSuite.ts`
+- Root Cause: First CSV/schools backfill minted `data_source=schools` hard locks so same-tenant corrective re-import was rejected forever. Trusted lock membership compared raw ids (`123` vs `cfbd-123`). Messaging age scanned older school rows, so a stale RAM age-18 defeated a later persisted minor attestation. `transfer.created` treated `AWAITING_FUNDING` as passable and terminalized unfunded deliveries.
+- Patch: Hard CSV locks are only `cfbd`/`cfbd_api`/`sidearm_scrape`. Schools backfill no longer mints locks. Lock checks canonicalize via `normalizeSchoolClaim`. Consent age/consent come only from the latest school-scoped row; incomplete multi-row timestamps fail closed. `transfer.created` requires `FUNDED` and returns 503/retryable when unfunded.
+- Red Test: Prior head treated schools locks as TRUSTED_DIRECTORY_LOCKED, missed bare/cfbd id aliasing, and could pick a stale adult age. Unfunded transfer could mark applied.
+- Green Test: `node --import tsx src/spaExpressAuthzTestSuite.ts` and `src/stripeWebhookPostgresTestSuite.ts` passed (schools self-lock corrective ok, canonicalize lock, latest age, unfunded transfer 503).
+- Regression Guard: spa-express-authz + stripe webhook postgres suites.
+- Residual Risk: Hosted PostgREST fidelity, officer actor, period calendar, PREP 403, terminal audit, async payment remain backlog below P0. Do not merge. Do not apply live.
+- Recurrence Count: 1
+- Status: Active
+- Audit: 2026-12-15, Jonathan, NACHO round-11. Do not merge. Do not apply live.

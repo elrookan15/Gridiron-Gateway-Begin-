@@ -257,15 +257,21 @@ export function messagingFactsFromServer(
         return left.index - right.index;
       })
     : [];
-  const latest = ordered.at(-1)?.record;
-  const latestRevoked = timestampsComplete
-    ? Boolean(latest?.revokedAt)
-    : schoolRows.some((record) => Boolean(record.revokedAt));
-  const scoped = athleteRows.filter((record) => consentRecordActive(record, context));
-  const ageRow = scoped.find((record) => Number.isInteger(record.athleteAge));
+  // Age/consent come only from the latest school-scoped row. Incomplete
+  // timestamps across multiple rows fail closed — a stale RAM age-18 must not
+  // outrank a later persisted minor attestation. A single incomplete row is
+  // the only deterministic latest when ordering is impossible.
+  const latest = timestampsComplete
+    ? ordered.at(-1)?.record
+    : schoolRows.length === 1
+      ? schoolRows[0]
+      : undefined;
+  if (!latest || Boolean(latest.revokedAt) || !consentRecordActive(latest, context)) {
+    return { athleteAge: null, hasParentalConsent: false };
+  }
   return {
-    athleteAge: latestRevoked ? null : ageRow?.athleteAge ?? null,
-    hasParentalConsent: !latestRevoked && scoped.some((record) => consentStatusVerified(record.minorSafetyStatus)),
+    athleteAge: Number.isInteger(latest.athleteAge) ? latest.athleteAge ?? null : null,
+    hasParentalConsent: consentStatusVerified(latest.minorSafetyStatus),
   };
 }
 
@@ -296,12 +302,14 @@ export function telemetryReadAllowed(
   return schoolClaimsMatch(schoolId, athleteSchoolId);
 }
 
-/** Sources that lock a school against CSV overwrite. Includes schools-table backfill. */
+/**
+ * Hard locks that block CSV overwrite. `schools` backfill is not a hard lock —
+ * a first CSV import must not mint a forever self-lock against same-tenant correction.
+ */
 export function isTrustedDirectoryLockSource(dataSource: string): boolean {
   return dataSource === "cfbd"
     || dataSource === "cfbd_api"
-    || dataSource === "sidearm_scrape"
-    || dataSource === "schools";
+    || dataSource === "sidearm_scrape";
 }
 
 export function csvImportDecision(
@@ -319,9 +327,16 @@ export function csvImportDecision(
   }
   if (programs.length === 0 && coaches.length === 0) return { ok: false, error: "CSV_EMPTY" };
   const trusted = new Set(
-    existing.filter((program) => isTrustedDirectoryLockSource(program.dataSource)).map((program) => program.id),
+    existing
+      .filter((program) => isTrustedDirectoryLockSource(program.dataSource))
+      .map((program) => normalizeSchoolClaim(program.id))
+      .filter((id): id is string => Boolean(id)),
   );
-  if (programs.some((program) => trusted.has(program.id)) || coaches.some((coach) => trusted.has(coach.schoolId))) {
+  const hitsTrusted = (raw: string) => {
+    const normalized = normalizeSchoolClaim(raw);
+    return Boolean(normalized && trusted.has(normalized));
+  };
+  if (programs.some((program) => hitsTrusted(program.id)) || coaches.some((coach) => hitsTrusted(coach.schoolId))) {
     return { ok: false, error: "TRUSTED_DIRECTORY_LOCKED" };
   }
   return { ok: true, error: "" };

@@ -787,12 +787,67 @@ async function main(): Promise<void> {
     "tenant CSV import rejects foreign and trusted rows",
     csvImportDecision([{ id: "csv-juco-other" }], [{ schoolId: "csv-juco-other" }], [], "cfbd-1", false).error === "TENANT_MISMATCH" &&
       csvImportDecision([{ id: "cfbd-1" }], [{ schoolId: "cfbd-1" }], [{ id: "cfbd-1", dataSource: "cfbd" }], "cfbd-1", false).error === "TRUSTED_DIRECTORY_LOCKED" &&
-      csvImportDecision([{ id: "cfbd-1" }], [{ schoolId: "cfbd-1" }], [{ id: "cfbd-1", dataSource: "schools" }], "cfbd-1", false).error === "TRUSTED_DIRECTORY_LOCKED" &&
+      csvImportDecision([{ id: "cfbd-1" }], [{ schoolId: "cfbd-1" }], [{ id: "cfbd-1", dataSource: "schools" }], "cfbd-1", false).ok &&
       csvImportDecision([{ id: "cfbd-1" }], [{ schoolId: "cfbd-1" }], [], "cfbd-1", false).ok,
   );
   check(
-    "schools-fallback locks are trusted against CSV overwrite",
-    csvImportDecision([{ id: "school-seed-1" }], [{ schoolId: "school-seed-1" }], [{ id: "school-seed-1", dataSource: "schools" }], null, true).error === "TRUSTED_DIRECTORY_LOCKED",
+    "schools self-lock does not block same-tenant corrective CSV",
+    csvImportDecision([{ id: "school-seed-1" }], [{ schoolId: "school-seed-1" }], [{ id: "school-seed-1", dataSource: "schools" }], null, true).ok,
+  );
+  check(
+    "trusted lock ids canonicalize bare vs cfbd-prefixed forms",
+    csvImportDecision([{ id: "123" }], [{ schoolId: "123" }], [{ id: "cfbd-123", dataSource: "cfbd" }], "123", false).error === "TRUSTED_DIRECTORY_LOCKED" &&
+      csvImportDecision([{ id: "cfbd-123" }], [{ schoolId: "cfbd-123" }], [{ id: "123", dataSource: "sidearm_scrape" }], "cfbd-123", false).error === "TRUSTED_DIRECTORY_LOCKED",
+  );
+  const staleAdultAge = messagingFactsFromServer(
+    [
+      {
+        athleteId: "athlete-1",
+        minorSafetyStatus: "VERIFIED",
+        athleteAge: 18,
+        schoolId: "cfbd-1",
+        consentScope: ["Messaging Consent"],
+        timestamp: "2026-12-01T00:00:00.000Z",
+      },
+      {
+        athleteId: "athlete-1",
+        minorSafetyStatus: "PENDING_PARENT_VERIFICATION",
+        athleteAge: 16,
+        schoolId: "cfbd-1",
+        consentScope: ["Messaging Consent"],
+        timestamp: "2026-12-10T00:00:00.000Z",
+      },
+    ],
+    "athlete-1",
+    { schoolId: "cfbd-1" },
+  );
+  check(
+    "latest persisted age wins over a stale RAM adult age",
+    staleAdultAge.athleteAge === 16 && staleAdultAge.hasParentalConsent === false,
+  );
+  const incompleteAgeScan = messagingFactsFromServer(
+    [
+      {
+        athleteId: "athlete-1",
+        minorSafetyStatus: "VERIFIED",
+        athleteAge: 18,
+        schoolId: "cfbd-1",
+        consentScope: ["Messaging Consent"],
+      },
+      {
+        athleteId: "athlete-1",
+        minorSafetyStatus: "PENDING_PARENT_VERIFICATION",
+        athleteAge: 16,
+        schoolId: "cfbd-1",
+        consentScope: ["Messaging Consent"],
+      },
+    ],
+    "athlete-1",
+    { schoolId: "cfbd-1" },
+  );
+  check(
+    "incomplete consent timestamps fail closed on age and consent",
+    incompleteAgeScan.athleteAge === null && incompleteAgeScan.hasParentalConsent === false,
   );
   const tiedRevoke = messagingFactsFromServer(
     [

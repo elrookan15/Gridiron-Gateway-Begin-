@@ -122,7 +122,7 @@ async function backfillTrustedDirectoryLocks(): Promise<DirectoryPersistResult> 
     if (!programs.ok) return { ok: false, upserted: 0, error: programs.error };
     for (const row of programs.rows) {
       const source = String(row.data_source ?? "");
-      if (!isTrustedDirectoryLockSource(source) || source === "schools") continue;
+      if (!isTrustedDirectoryLockSource(source)) continue;
       trustedProgramRows += 1;
       const schoolId = String(row.id);
       if (!locked.has(schoolId)) {
@@ -134,28 +134,27 @@ async function backfillTrustedDirectoryLocks(): Promise<DirectoryPersistResult> 
   if (schoolsState === "unreadable") {
     return { ok: false, upserted: 0, error: "schools was unreadable; trusted lock backfill refused." };
   }
+  // Do not mint data_source=schools locks. A CSV upsert into schools would
+  // self-lock the tenant and reject every corrective re-import forever.
   let schoolRows = 0;
   if (schoolsState === "present" && (programState === "missing" || trustedProgramRows === 0)) {
     const schools = await selectDirectoryRows("schools", "school_id", "school_id");
     if (!schools.ok) return { ok: false, upserted: 0, error: schools.error };
     schoolRows = schools.rows.length;
-    for (const row of schools.rows) {
-      const schoolId = String(row.school_id ?? "");
-      if (!schoolId || locked.has(schoolId)) continue;
-      locks.push({ school_id: schoolId, data_source: "schools", updated_at: stamped });
-    }
   }
   if (programState === "missing" && schoolsState === "missing" && locked.size === 0) {
     return { ok: false, upserted: 0, error: "trusted directory source was missing; lock backfill refused." };
   }
   if (trustedProgramRows === 0 && schoolRows > 0 && locks.length === 0 && locked.size === 0) {
-    return { ok: false, upserted: 0, error: "schools were populated and no trusted lock was produced; lock backfill refused." };
+    // Schools are populated but are not a hard CSV lock source. Fail closed only
+    // when no hard locks exist and program_directory also had no trusted rows.
+    return { ok: true, upserted: 0 };
   }
   if (programState !== "missing" && trustedProgramRows === 0 && schoolRows === 0 && locked.size === 0 && schoolsState === "present") {
     const schools = await selectDirectoryRows("schools", "school_id", "school_id");
     if (!schools.ok) return { ok: false, upserted: 0, error: schools.error };
     if (schools.rows.length > 0) {
-      return { ok: false, upserted: 0, error: "program_directory had no trusted rows while schools were populated; lock backfill refused." };
+      return { ok: true, upserted: 0 };
     }
   }
   if (locks.length === 0) return { ok: true, upserted: 0 };

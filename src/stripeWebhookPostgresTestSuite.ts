@@ -376,6 +376,26 @@ async function main(): Promise<void> {
     const checkoutBody = await checkout.json() as { outcome?: string };
     check("handler rejects an unpaid checkout session as terminal", checkout.status === 200 && checkoutBody.outcome === "ESCROW_AMOUNT_MISMATCH", `${checkout.status} ${checkoutBody.outcome ?? ""}`);
 
+    const transferUnfunded = await postEvent({
+      id: "evt-handler-transfer-unfunded",
+      type: "transfer.created",
+      livemode: false,
+      data: {
+        object: {
+          metadata: { campaignId: "cmp-mismatch" },
+          amount: 250000,
+          currency: "usd",
+        },
+      },
+    });
+    const transferUnfundedBody = await transferUnfunded.json() as { outcome?: string; error?: string };
+    const transferUnfundedEvent = runPsql(psql, port, "gg_webhook", "SELECT coalesce(apply_status, '') FROM public.rallysafe_stripe_events WHERE event_id = 'evt-handler-transfer-unfunded';");
+    check(
+      "transfer.created on unfunded campaign is retryable not terminal",
+      transferUnfunded.status === 503 && transferUnfundedBody.error === "ESCROW_NOT_FUNDED" && transferUnfundedEvent.output.trim() !== "applied",
+      `${transferUnfunded.status} ${transferUnfundedBody.error ?? ""} ${transferUnfundedEvent.output.trim()}`,
+    );
+
     runPsql(
       psql,
       port,

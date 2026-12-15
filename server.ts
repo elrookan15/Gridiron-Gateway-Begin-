@@ -1992,6 +1992,10 @@ app.post("/api/v1/rallysafe/webhooks/stripe", verifyStripeWebhook, async (req, r
       if (!stripeAmountMatchesCampaign(type, req.body?.livemode, data?.object, campaign as EscrowCampaignRecord)) {
         return finishTerminal("ESCROW_AMOUNT_MISMATCH", "ESCROW_AMOUNT_MISMATCH", "Webhook amount or currency does not match the campaign.");
       }
+      // Transfer release binds a funded campaign only. Unfunded is transient — retry.
+      if (campaign.escrowStatus !== "FUNDED") {
+        return failRetryable("ESCROW_NOT_FUNDED", "transfer.created requires a FUNDED campaign.");
+      }
       // This HMAC-verified delivery is the milestone proof; bind portal/CSC/plane before marking it.
       const releaseGate = canReleaseNilEscrow({
         ...(campaign as EscrowCampaignRecord),
@@ -2003,11 +2007,6 @@ app.post("/api/v1/rallysafe/webhooks/stripe", verifyStripeWebhook, async (req, r
           releaseGate.code,
           "transfer.created is bound to the RallySafe release gate and was refused.",
         );
-      }
-      if (!webhookFundingAllowed(campaign.escrowStatus) && campaign.escrowStatus !== "FUNDED") {
-        eventOutcome = "ESCROW_STATE_GUARD";
-        applied = true;
-        break;
       }
       const marked = await persistEscrowWebhookApply(campaign as EscrowCampaignRecord, null);
       if (!marked.ok) {
