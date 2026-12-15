@@ -129,9 +129,38 @@ check(
   "executable rollback drops the new guards and restores directory reads",
   rollback.includes("DROP TRIGGER IF EXISTS trg_guard_contact_authorized") &&
     rollback.includes("DROP FUNCTION IF EXISTS public.fn_guard_contact_authorized_insert") &&
-    rollback.includes('CREATE POLICY "Users can view public user profiles"') &&
-    rollback.includes('CREATE POLICY "college_coaches_public_read"') &&
+    rollback.includes("gridiron_rls_privilege_snapshot") &&
+    rollback.includes("rollback refused to invent grants") &&
+    !/GRANT SELECT ON TABLE public\.(athlete_profiles|college_coaches|users|program_directory|coaching_staff)/.test(rollback) &&
     !/\bDROP\s+TABLE\b/i.test(rollback),
+);
+const writableBlock = sql.split("writable text[] := ARRAY[")[1]?.split("];")[0] ?? "";
+check(
+  "athlete self-update excludes ranking and measurable columns",
+  writableBlock.includes("'first_name'") &&
+    !writableBlock.includes("star_rating") &&
+    !writableBlock.includes("position_tier") &&
+    !writableBlock.includes("height_inches") &&
+    !writableBlock.includes("weight_lbs") &&
+    !writableBlock.includes("forty_yard_dash") &&
+    !writableBlock.includes("vertical_jump_inches"),
+);
+check(
+  "policy audit matches table, command, and permissive flag",
+  sql.includes("p.permissive = 'PERMISSIVE'") &&
+    sql.includes("allowed.tablename = p.tablename") &&
+    sql.includes("allowed.cmd = p.cmd") &&
+    sql.includes("users_self_update"),
+);
+check(
+  "users name read stays available for the SPA join and role is not a column grant",
+  sql.includes("USING (true)") &&
+    sql.includes("users_own_authorization") &&
+    !sql.includes("GRANT SELECT (role) ON TABLE public.users"),
+);
+check(
+  "merge does not apply; the next db push is operator-only",
+  sql.includes("The next operator") && sql.includes("supabase db push") && sql.includes("Apply is operator-only"),
 );
 check(
   "missing optional relations defer with NOTICE and do not abort the file",
@@ -280,6 +309,8 @@ CREATE TABLE users (
 );
 CREATE TABLE athlete_profiles (
   user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  first_name TEXT,
+  last_name TEXT,
   primary_position TEXT,
   grad_class INTEGER,
   ncaa_eligibility_id TEXT,
@@ -343,6 +374,9 @@ CREATE TRIGGER trg_apply_parental_consent
   EXECUTE FUNCTION public.fn_apply_parental_consent_authorization();
 ALTER TABLE public.users ENABLE ROW LEVEL SECURITY;
 CREATE POLICY stray_open ON public.users FOR SELECT TO authenticated USING (true);
+CREATE POLICY college_coaches_public_read ON public.users FOR SELECT TO authenticated USING (true);
+CREATE POLICY athlete_profiles_public_read ON public.athlete_profiles FOR UPDATE TO authenticated USING (true) WITH CHECK (true);
+CREATE POLICY users_restrictive_hold ON public.users AS RESTRICTIVE FOR SELECT TO authenticated USING (true);
 INSERT INTO public.program_directory (id, institution_name, classification, data_source)
 VALUES ('prog-fixture', 'Fixture Program', 'fcs', 'cfbd_api');
 INSERT INTO public.coaching_staff (id, program_id, full_name, title, staff_page_url, source, is_active)
@@ -441,6 +475,15 @@ function executeShapes(): void {
       "UPDATE public.athlete_profiles SET first_name = 'Selfed' WHERE athlete_id = '11111111-1111-1111-1111-111111111111';",
       true,
     );
+    assertAuthenticated(
+      psql,
+      port,
+      "gg_rls_lean",
+      "11111111-1111-1111-1111-111111111111",
+      "lean authenticated athlete cannot update own star_rating",
+      "UPDATE public.athlete_profiles SET star_rating = 5 WHERE athlete_id = '11111111-1111-1111-1111-111111111111';",
+      false,
+    );
     const leanPolicy = runPsql(
       psql,
       port,
@@ -468,6 +511,13 @@ function executeShapes(): void {
       "SELECT has_table_privilege('anon', 'public.college_coaches', 'SELECT');",
     );
     check("lean rollback restores college_coaches SELECT", leanGrant.output.trim() === "t", leanGrant.output.trim());
+    const leanUpdateGrant = runPsql(
+      psql,
+      port,
+      "gg_rls_lean",
+      "SELECT has_table_privilege('authenticated', 'public.athlete_profiles', 'UPDATE');",
+    );
+    check("lean rollback does not invent athlete UPDATE", leanUpdateGrant.output.trim() === "f", leanUpdateGrant.output.trim());
 
     const compositeDb = runPsql(psql, port, "postgres", "CREATE DATABASE gg_rls_composite;");
     check("composite database created", compositeDb.status === 0, compositeDb.output);
@@ -485,6 +535,27 @@ function executeShapes(): void {
       "SELECT count(*) FROM pg_policies WHERE tablename = 'users' AND policyname = 'stray_open';",
     );
     check("composite migration drops stray permissive users policy", stray.output.trim() === "0", stray.output.trim());
+    const wrongTable = runPsql(
+      psql,
+      port,
+      "gg_rls_composite",
+      "SELECT count(*) FROM pg_policies WHERE tablename = 'users' AND policyname = 'college_coaches_public_read';",
+    );
+    check("composite migration drops an allowlisted name on the wrong table", wrongTable.output.trim() === "0", wrongTable.output.trim());
+    const wrongCmd = runPsql(
+      psql,
+      port,
+      "gg_rls_composite",
+      "SELECT count(*) FROM pg_policies WHERE tablename = 'athlete_profiles' AND policyname = 'athlete_profiles_public_read' AND cmd = 'UPDATE';",
+    );
+    check("composite migration drops an allowlisted name on the wrong command", wrongCmd.output.trim() === "0", wrongCmd.output.trim());
+    const restrictive = runPsql(
+      psql,
+      port,
+      "gg_rls_composite",
+      "SELECT count(*) FROM pg_policies WHERE tablename = 'users' AND policyname = 'users_restrictive_hold' AND permissive = 'RESTRICTIVE';",
+    );
+    check("composite migration preserves a restrictive policy", restrictive.output.trim() === "1", restrictive.output.trim());
     const writeGrant = runPsql(
       psql,
       port,
@@ -507,9 +578,18 @@ function executeShapes(): void {
       port,
       "gg_rls_composite",
       "11111111-1111-1111-1111-111111111111",
-      "composite authenticated athlete can select own role",
-      "SELECT role FROM public.users;",
+      "composite authenticated athlete can read own role through the scoped function",
+      "SELECT role FROM public.users_own_authorization();",
       true,
+    );
+    assertAuthenticated(
+      psql,
+      port,
+      "gg_rls_composite",
+      "11111111-1111-1111-1111-111111111111",
+      "composite authenticated athlete cannot select role as a users column",
+      "SELECT role FROM public.users;",
+      false,
     );
     const otherUser = runPsql(
       psql,
@@ -530,8 +610,8 @@ function executeShapes(): void {
        SELECT count(*) FROM public.users;`,
     );
     check(
-      "composite authenticated users read is self-scoped",
-      enumerated.status === 0 && enumerated.output.trim().split("\n").at(-1) === "1",
+      "composite authenticated users name read includes the joined user",
+      enumerated.status === 0 && Number(enumerated.output.trim().split("\n").at(-1)) >= 2,
       enumerated.output.trim(),
     );
     assertAuthenticated(
@@ -539,9 +619,27 @@ function executeShapes(): void {
       port,
       "gg_rls_composite",
       "11111111-1111-1111-1111-111111111111",
-      "composite authenticated athlete can update own star_rating",
-      "UPDATE public.athlete_profiles SET star_rating = 5 WHERE user_id = '11111111-1111-1111-1111-111111111111';",
+      "composite authenticated athlete can read another user name for the SPA join",
+      "SELECT first_name FROM public.users WHERE id = '33333333-3333-3333-3333-333333333333';",
       true,
+    );
+    assertAuthenticated(
+      psql,
+      port,
+      "gg_rls_composite",
+      "11111111-1111-1111-1111-111111111111",
+      "composite authenticated athlete can update own users first_name",
+      "UPDATE public.users SET first_name = 'Selfed' WHERE id = '11111111-1111-1111-1111-111111111111';",
+      true,
+    );
+    assertAuthenticated(
+      psql,
+      port,
+      "gg_rls_composite",
+      "11111111-1111-1111-1111-111111111111",
+      "composite authenticated athlete cannot update own star_rating",
+      "UPDATE public.athlete_profiles SET star_rating = 5 WHERE user_id = '11111111-1111-1111-1111-111111111111';",
+      false,
     );
     const crossUpdate = runPsql(
       psql,
@@ -549,12 +647,12 @@ function executeShapes(): void {
       "gg_rls_composite",
       `SELECT set_config('request.jwt.claim.sub', '11111111-1111-1111-1111-111111111111', false);
        SET ROLE authenticated;
-       UPDATE public.athlete_profiles SET star_rating = 1 WHERE user_id = '33333333-3333-3333-3333-333333333333';
-       SELECT star_rating FROM public.athlete_profiles WHERE user_id = '33333333-3333-3333-3333-333333333333';`,
+       UPDATE public.athlete_profiles SET first_name = 'Hijacked' WHERE user_id = '33333333-3333-3333-3333-333333333333';
+       SELECT first_name FROM public.athlete_profiles WHERE user_id = '33333333-3333-3333-3333-333333333333';`,
     );
     check(
       "composite authenticated athlete cannot update another athlete",
-      crossUpdate.status === 0 && crossUpdate.output.trim().endsWith("2"),
+      crossUpdate.status === 0 && !crossUpdate.output.includes("Hijacked"),
       crossUpdate.output.trim(),
     );
     const nested = runPsql(
@@ -566,14 +664,22 @@ function executeShapes(): void {
          UPDATE public.athlete_profiles SET contact_authorized = TRUE WHERE user_id = NEW.user_id;
          RETURN NEW;
        END $$;
-       CREATE TRIGGER zz_nested_contact AFTER UPDATE OF star_rating ON public.athlete_profiles
+       CREATE TRIGGER zz_nested_contact AFTER UPDATE OF first_name ON public.athlete_profiles
          FOR EACH ROW EXECUTE FUNCTION public.zz_nested_contact();
-       UPDATE public.athlete_profiles SET star_rating = 4 WHERE user_id = '11111111-1111-1111-1111-111111111111';`,
+       SELECT set_config('request.jwt.claim.sub', '11111111-1111-1111-1111-111111111111', false);
+       SET ROLE authenticated;
+       UPDATE public.athlete_profiles SET first_name = 'Nested' WHERE user_id = '11111111-1111-1111-1111-111111111111';`,
+    );
+    const contactAfterNested = runPsql(
+      psql,
+      port,
+      "gg_rls_composite",
+      "SELECT contact_authorized FROM public.athlete_profiles WHERE user_id = '11111111-1111-1111-1111-111111111111';",
     );
     check(
       "composite nested trigger cannot flip contact_authorized",
-      nested.status !== 0 && nested.output.includes("contact_authorized may change only through the parental consent trigger"),
-      nested.output.trim(),
+      nested.status !== 0 && contactAfterNested.output.trim() === "f",
+      `${nested.output.trim()} contact=${contactAfterNested.output.trim()}`,
     );
     const dropNested = runPsql(psql, port, "gg_rls_composite", "DROP TRIGGER IF EXISTS zz_nested_contact ON public.athlete_profiles;");
     check("composite nested trigger removed", dropNested.status === 0, dropNested.output);
@@ -620,20 +726,27 @@ function executeShapes(): void {
     );
     const compositeRollback = runPsql(psql, port, "gg_rls_composite", rollbackSql);
     check("composite schema rollback completes", compositeRollback.status === 0, compositeRollback.output);
-    const compositePolicy = runPsql(
+    const restoredStray = runPsql(
       psql,
       port,
       "gg_rls_composite",
-      `SELECT count(*) FROM pg_policies WHERE tablename = 'users' AND policyname = 'Users can view public user profiles';`,
+      "SELECT count(*) FROM pg_policies WHERE tablename = 'users' AND policyname = 'stray_open';",
     );
-    check("composite rollback restores users public read policy", compositePolicy.output.trim() === "1", compositePolicy.output.trim());
+    check("composite rollback restores the snapshotted users policy", restoredStray.output.trim() === "1", restoredStray.output.trim());
+    const hardenedGone = runPsql(
+      psql,
+      port,
+      "gg_rls_composite",
+      "SELECT count(*) FROM pg_policies WHERE tablename = 'users' AND policyname = 'users_select_authenticated';",
+    );
+    check("composite rollback drops the hardening users policy", hardenedGone.output.trim() === "0", hardenedGone.output.trim());
     const compositeGrant = runPsql(
       psql,
       port,
       "gg_rls_composite",
-      "SELECT has_table_privilege('anon', 'public.users', 'SELECT') AND has_table_privilege('anon', 'public.college_coaches', 'SELECT');",
+      "SELECT has_table_privilege('anon', 'public.users', 'SELECT') AND has_table_privilege('anon', 'public.college_coaches', 'SELECT') AND has_column_privilege('anon', 'public.users', 'email', 'SELECT');",
     );
-    check("composite rollback restores SELECT grants", compositeGrant.output.trim() === "t", compositeGrant.output.trim());
+    check("composite rollback restores the prior SELECT grants", compositeGrant.output.trim() === "t", compositeGrant.output.trim());
   } finally {
     spawnSync(pgCtl, ["-D", dataDir, "-m", "fast", "stop"], { encoding: "utf8", stdio: "ignore" });
     fs.rmSync(dataDir, { recursive: true, force: true });

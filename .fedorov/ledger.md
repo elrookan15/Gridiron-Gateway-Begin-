@@ -19,6 +19,7 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 | 2026-12-15 | RLS migration aborted on the lean production shape before college_coaches protection | supabase-rls | security | Active |
 | 2026-12-15 | RLS gate pinned Postgres bins to 15-17 while CI installed 18 | supabase-rls | qa | Active |
 | 2026-12-15 | Consent depth bypass, surviving write grants, and unrestored rollback | supabase-rls | security | Active |
+| 2026-12-15 | Athlete ranking self-edit, wiped users update, and invented rollback grants | supabase-rls | security | Active |
 
 ## Entries
 
@@ -220,4 +221,19 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Recurrence Count: 1
 - Status: Active
 - Audit: 2026-12-15, Jonathan NACHO round-3 RLS revision. Do not merge. Do not apply live.
+
+## [2026-12-15] Athlete ranking self-edit, wiped users update, and invented rollback grants
+
+- Category: supabase-rls
+- Persona: security
+- File(s): `supabase/migrations/20261215010000_athlete_column_split_and_ingest_rls.sql`, `supabase/rollbacks/20261215010000_athlete_column_split_and_ingest_rls.rollback.sql`, `src/rlsPolicyTestSuite.ts`, `docs/live-supabase-ops.md`
+- Root Cause: Athlete self-update granted `star_rating`, `position_tier`, and measurables. The later column wipe removed the users self-update grant, and `users_select_authenticated` stayed self-only, so `users!inner(first_name, last_name)` could not read another user. Rollback granted table SELECT on all five tables. The policy sweep matched names only and dropped restrictive policies.
+- Patch: Self-update keeps identity columns and excludes ranking and measurables. Users name columns are readable to authenticated sessions. Own role comes from `users_own_authorization`. Users self-update is regranted after the wipe. The first apply snapshots prior grants and policies. Rollback restores that snapshot and refuses to invent table SELECT. The audit matches table, command, and permissive, and leaves restrictive policies.
+- Red Test: On `aa96295`, the suite required an authenticated athlete to update own `star_rating`, and rollback granted table SELECT on the five tables.
+- Green Test: `npx tsc --noEmit` exited 0. `npm run test:rls-policy` and `npm run test:ci-orphans` passed on PostgreSQL 16, including authenticated denials on lean and composite shapes and snapshot rollback.
+- Regression Guard: `test:rls-policy`, also rerun by the orphan gate.
+- Residual Risk: Live grants and a live rollback rehearsal are UNVERIFIED. Merging does not apply. The next operator `supabase db push` applies this migration. Do not merge until that apply is authorized.
+- Recurrence Count: 1
+- Status: Active
+- Audit: 2026-12-15, Jonathan, NACHO round-4. Do not merge. Do not apply live.
 

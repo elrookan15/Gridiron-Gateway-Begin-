@@ -1,12 +1,61 @@
 -- =============================================================================
 -- Gridiron Gateway — public scouting columns vs private academics/contact
 -- Forward-only and idempotent. Do not apply to a live project from this PR.
+-- Merging this pull request does not apply the migration. The next operator
+-- `supabase db push` applies every pending migration, including this file.
+-- Apply is operator-only. Do not merge until that apply is authorized.
 -- Public recruiting reads keep scouting columns. GPA, SAT, ACT, NCAA id,
 -- coach email/phone, and ingest contact fields stay off PUBLIC/anon grants.
 -- Pre-existing column grants survive a table-level REVOKE SELECT, so every
 -- present column is revoked per column from PUBLIC, anon, and authenticated
 -- before the allowlist is granted again.
 -- =============================================================================
+
+DO $$
+BEGIN
+  CREATE TABLE IF NOT EXISTS public.gridiron_rls_privilege_snapshot (
+    grantee text NOT NULL,
+    table_name text NOT NULL,
+    privilege_type text NOT NULL,
+    column_name text NOT NULL DEFAULT '',
+    PRIMARY KEY (grantee, table_name, privilege_type, column_name)
+  );
+  CREATE TABLE IF NOT EXISTS public.gridiron_rls_policy_snapshot (
+    tablename text NOT NULL,
+    policyname text NOT NULL,
+    permissive text NOT NULL,
+    roles text[] NOT NULL,
+    cmd text NOT NULL,
+    qual text,
+    with_check text,
+    PRIMARY KEY (tablename, policyname)
+  );
+  REVOKE ALL ON TABLE public.gridiron_rls_privilege_snapshot FROM PUBLIC, anon, authenticated;
+  REVOKE ALL ON TABLE public.gridiron_rls_policy_snapshot FROM PUBLIC, anon, authenticated;
+
+  IF NOT EXISTS (SELECT 1 FROM public.gridiron_rls_privilege_snapshot) THEN
+    INSERT INTO public.gridiron_rls_privilege_snapshot (grantee, table_name, privilege_type, column_name)
+    SELECT grantee, table_name, privilege_type, ''
+    FROM information_schema.table_privileges
+    WHERE table_schema = 'public'
+      AND table_name IN ('athlete_profiles', 'college_coaches', 'program_directory', 'coaching_staff', 'users')
+      AND grantee IN ('anon', 'authenticated', 'PUBLIC');
+
+    INSERT INTO public.gridiron_rls_privilege_snapshot (grantee, table_name, privilege_type, column_name)
+    SELECT grantee, table_name, privilege_type, column_name
+    FROM information_schema.column_privileges
+    WHERE table_schema = 'public'
+      AND table_name IN ('athlete_profiles', 'college_coaches', 'program_directory', 'coaching_staff', 'users')
+      AND grantee IN ('anon', 'authenticated', 'PUBLIC')
+    ON CONFLICT DO NOTHING;
+
+    INSERT INTO public.gridiron_rls_policy_snapshot (tablename, policyname, permissive, roles, cmd, qual, with_check)
+    SELECT tablename, policyname, permissive, roles, cmd, qual, with_check
+    FROM pg_policies
+    WHERE schemaname = 'public'
+      AND tablename IN ('athlete_profiles', 'college_coaches', 'program_directory', 'coaching_staff', 'users');
+  END IF;
+END $$;
 
 DO $$
 DECLARE
@@ -517,15 +566,41 @@ BEGIN
       ON public.users
       FOR SELECT
       TO authenticated
-      USING (id = auth.uid())
+      USING (true)
   $pol$;
-  EXECUTE 'GRANT SELECT (role) ON TABLE public.users TO authenticated';
+
   IF EXISTS (
     SELECT 1 FROM information_schema.columns
     WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'guardian_id'
   ) THEN
-    EXECUTE 'GRANT SELECT (guardian_id) ON TABLE public.users TO authenticated';
+    EXECUTE $fn$
+      CREATE OR REPLACE FUNCTION public.users_own_authorization()
+      RETURNS TABLE (role text, guardian_id uuid)
+      LANGUAGE sql
+      SECURITY DEFINER
+      SET search_path = public, pg_temp
+      AS $body$
+        SELECT u.role, u.guardian_id
+        FROM public.users u
+        WHERE u.id = auth.uid()
+      $body$
+    $fn$;
+  ELSE
+    EXECUTE $fn$
+      CREATE OR REPLACE FUNCTION public.users_own_authorization()
+      RETURNS TABLE (role text, guardian_id uuid)
+      LANGUAGE sql
+      SECURITY DEFINER
+      SET search_path = public, pg_temp
+      AS $body$
+        SELECT u.role, NULL::uuid
+        FROM public.users u
+        WHERE u.id = auth.uid()
+      $body$
+    $fn$;
   END IF;
+  EXECUTE 'REVOKE ALL ON FUNCTION public.users_own_authorization() FROM PUBLIC, anon';
+  EXECUTE 'GRANT EXECUTE ON FUNCTION public.users_own_authorization() TO authenticated';
 
   IF (
     SELECT count(*) FROM information_schema.columns
@@ -579,8 +654,7 @@ DO $$
 DECLARE
   writable text[] := ARRAY[
     'first_name', 'last_name', 'grad_year', 'grad_class', 'primary_position',
-    'secondary_position', 'state', 'city_state', 'high_school', 'star_rating',
-    'height_inches', 'weight_lbs', 'forty_yard_dash', 'vertical_jump_inches', 'position_tier'
+    'secondary_position', 'state', 'city_state', 'high_school'
   ];
   present text[];
   grant_list text;
@@ -712,40 +786,99 @@ END $$;
 
 DO $$
 DECLARE
-  allowed text[] := ARRAY[
-    'athlete_profiles_public_read',
-    'athlete_profiles_self_update',
-    'college_coaches_public_read',
-    'program_directory_public_read',
-    'coaching_staff_public_read',
-    'users_select_authenticated'
-  ];
+  present text[];
+  grant_list text;
+BEGIN
+  IF to_regclass('public.users') IS NULL THEN
+    RAISE NOTICE 'users absent on this schema; self-update deferred';
+    RETURN;
+  END IF;
+
+  SELECT coalesce(array_agg(column_name ORDER BY column_name), ARRAY[]::text[])
+    INTO present
+  FROM information_schema.columns
+  WHERE table_schema = 'public'
+    AND table_name = 'users'
+    AND column_name = ANY (ARRAY['first_name', 'last_name', 'phone']);
+
+  IF array_length(present, 1) IS NOT NULL THEN
+    SELECT string_agg(format('%I', column_name), ', ')
+      INTO grant_list
+    FROM unnest(present) AS column_name;
+    EXECUTE format('GRANT UPDATE (%s) ON TABLE public.users TO authenticated', grant_list);
+  END IF;
+
+  EXECUTE 'DROP POLICY IF EXISTS users_self_update ON public.users';
+  EXECUTE $pol$
+    CREATE POLICY users_self_update
+      ON public.users
+      FOR UPDATE
+      TO authenticated
+      USING (id = auth.uid())
+      WITH CHECK (id = auth.uid())
+  $pol$;
+END $$;
+
+DO $$
+DECLARE
   stray record;
 BEGIN
   FOR stray IN
-    SELECT tablename, policyname
-    FROM pg_policies
-    WHERE schemaname = 'public'
-      AND tablename IN ('athlete_profiles', 'college_coaches', 'program_directory', 'coaching_staff', 'users')
-      AND policyname <> ALL (allowed)
+    SELECT p.tablename, p.policyname, p.cmd, p.permissive
+    FROM pg_policies p
+    WHERE p.schemaname = 'public'
+      AND p.tablename IN ('athlete_profiles', 'college_coaches', 'program_directory', 'coaching_staff', 'users')
+      AND p.permissive = 'PERMISSIVE'
+      AND NOT EXISTS (
+        SELECT 1
+        FROM (
+          VALUES
+            ('athlete_profiles', 'athlete_profiles_public_read', 'SELECT'),
+            ('athlete_profiles', 'athlete_profiles_self_update', 'UPDATE'),
+            ('college_coaches', 'college_coaches_public_read', 'SELECT'),
+            ('program_directory', 'program_directory_public_read', 'SELECT'),
+            ('coaching_staff', 'coaching_staff_public_read', 'SELECT'),
+            ('users', 'users_select_authenticated', 'SELECT'),
+            ('users', 'users_self_update', 'UPDATE')
+        ) AS allowed(tablename, policyname, cmd)
+        WHERE allowed.tablename = p.tablename
+          AND allowed.policyname = p.policyname
+          AND allowed.cmd = p.cmd
+      )
   LOOP
     EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', stray.policyname, stray.tablename);
   END LOOP;
 
   IF EXISTS (
     SELECT 1
-    FROM pg_policies
-    WHERE schemaname = 'public'
-      AND tablename IN ('athlete_profiles', 'college_coaches', 'program_directory', 'coaching_staff', 'users')
-      AND policyname <> ALL (allowed)
+    FROM pg_policies p
+    WHERE p.schemaname = 'public'
+      AND p.tablename IN ('athlete_profiles', 'college_coaches', 'program_directory', 'coaching_staff', 'users')
+      AND p.permissive = 'PERMISSIVE'
+      AND NOT EXISTS (
+        SELECT 1
+        FROM (
+          VALUES
+            ('athlete_profiles', 'athlete_profiles_public_read', 'SELECT'),
+            ('athlete_profiles', 'athlete_profiles_self_update', 'UPDATE'),
+            ('college_coaches', 'college_coaches_public_read', 'SELECT'),
+            ('program_directory', 'program_directory_public_read', 'SELECT'),
+            ('coaching_staff', 'coaching_staff_public_read', 'SELECT'),
+            ('users', 'users_select_authenticated', 'SELECT'),
+            ('users', 'users_self_update', 'UPDATE')
+        ) AS allowed(tablename, policyname, cmd)
+        WHERE allowed.tablename = p.tablename
+          AND allowed.policyname = p.policyname
+          AND allowed.cmd = p.cmd
+      )
   ) THEN
     RAISE EXCEPTION 'stray permissive policy remains after RLS hardening';
   END IF;
 END $$;
 
--- Rollback notes (operator, after merge; do not apply this migration live from the PR):
+-- Rollback notes (operator only, after a completed apply; do not apply this migration live from the PR):
+-- Merging does not apply. The next `supabase db push` does.
 -- Run supabase/rollbacks/20261215010000_athlete_column_split_and_ingest_rls.rollback.sql
--- only after an operator decides to reverse a completed apply. That file drops the new
--- triggers and functions and restores the prior users and directory read policies.
--- Column grants removed here are not reconstructed automatically.
+-- only after an operator decides to reverse a completed apply. That file restores the
+-- privilege and policy snapshot captured before the first apply. It does not invent table SELECT.
 -- This file does not drop relations and does not delete rows.

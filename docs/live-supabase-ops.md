@@ -53,6 +53,12 @@ Anon REST should return rows for:
 
 Null `email` → UI shows **Contact not verified** (do not invent addresses).
 
+## RLS hardening apply
+
+Merging the RLS hardening pull request does not apply `20261215010000_athlete_column_split_and_ingest_rls.sql`. The next operator `supabase db push` applies every pending migration, including that file. Apply is operator-only. Do not merge until that apply is authorized.
+
+Rollback restores the privilege and policy snapshot captured before the first apply. It does not invent table SELECT.
+
 ## Residual debt
 
 - Dossier still may join `schools_mvp_archive` / UUID paths.
