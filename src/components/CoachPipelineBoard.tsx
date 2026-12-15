@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 import { MOCK_COACH_PIPELINE_PROSPECTS } from "../data/mockData";
 import { CoachPipelineProspect } from "../types";
+import { FixtureHonestyBanner } from "./FixtureHonestyBanner";
 
 export const CoachPipelineBoard: React.FC = () => {
   const [prospects, setProspects] = useState<CoachPipelineProspect[]>(MOCK_COACH_PIPELINE_PROSPECTS);
@@ -282,6 +283,7 @@ export const CoachPipelineBoard: React.FC = () => {
 
   return (
     <div className="space-y-6">
+      <FixtureHonestyBanner surface="Legacy coach pipeline board" />
       {/* Toast Notification */}
       {toastMessage && (
         <div className="fixed bottom-6 right-6 z-50 bg-emerald-400 text-slate-950 font-black px-4 py-3 rounded-2xl shadow-2xl border border-emerald-300 flex items-center gap-2 text-xs animate-bounce">

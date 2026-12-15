@@ -14,6 +14,7 @@ import {
   ExternalLink
 } from 'lucide-react';
 import type { ExplodingTradeEscrow, TokenizedAssetAssetPointer } from '../types';
+import { FixtureHonestyBanner } from './FixtureHonestyBanner';
 
 const MOCK_ESCROW_PROPOSALS: ExplodingTradeEscrow[] = [
   {
@@ -149,7 +150,7 @@ export const RoundBlockTradeEscrowModule: React.FC = () => {
 
       setProposals(prev => [newTrade, ...prev]);
       setIsSubmitting(false);
-      setNotification(`Trade Escrow PDA Derived: ${newTrade.tradeAddress}. Locked $50.00 USDC Dynasty Collateral via CPI.`);
+      setNotification(`Fixture simulation: trade address ${newTrade.tradeAddress} was recorded locally. No PDA was derived and no USDC moved.`);
       setTimeout(() => setNotification(null), 5000);
     }, 1000);
   };
@@ -158,14 +159,14 @@ export const RoundBlockTradeEscrowModule: React.FC = () => {
     setProposals(prev => prev.map(p => {
       if (p.tradeAddress === tradeAddress) {
         if (p.expiresAtUnix <= nowUnix) {
-          alert('Error: On-chain Clock::get() evaluates current_time >= expires_at. Trade has EXPIRED.');
+          alert('Fixture simulation: local clock shows this trade window has expired. No on-chain Clock::get() ran.');
           return p;
         }
         return { ...p, status: 'ACCEPTED' };
       }
       return p;
     }));
-    setNotification('Instruction Executed: accept_trade signed on-chain before temporal lock expiration.');
+    setNotification('Fixture simulation: accept_trade stayed local. No wallet submitted the instruction.');
     setTimeout(() => setNotification(null), 5000);
   };
 
@@ -176,13 +177,14 @@ export const RoundBlockTradeEscrowModule: React.FC = () => {
       }
       return p;
     }));
-    setNotification('Instruction Executed: reclaim_trade closed PDA and refunded locked assets + collateral.');
+    setNotification('Fixture simulation: reclaim_trade did not close a PDA or refund assets.');
     setTimeout(() => setNotification(null), 5000);
   };
 
   return (
     <div className="max-w-7xl mx-auto space-y-6">
-      
+      <FixtureHonestyBanner surface="RoundBlock trade escrow" />
+
       {/* Top Banner Header */}
       <div className="relative rounded-2xl bg-gradient-to-r from-slate-950 via-slate-900 to-purple-950 p-6 md:p-8 border border-emerald-500/30 overflow-hidden shadow-2xl">
         <div className="absolute top-0 right-0 p-8 opacity-10 pointer-events-none">

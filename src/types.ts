@@ -809,6 +809,8 @@ export interface DatabaseAthleteProfile {
  * `scholarship_offers`→`schools` (MVP relational model in schema.sql).
  */
 export interface AthleteFullProfile {
+  /** Where this dossier row was read. Labels follow this, not `isDemoMode()`. */
+  provenance: "supabase" | "fixture";
   id: string;
   first_name: string;
   last_name: string;

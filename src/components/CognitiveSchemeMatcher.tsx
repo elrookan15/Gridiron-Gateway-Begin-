@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { CognitiveProfile } from "../types";
 import { Brain, Zap, Target, ShieldCheck, Activity, Award, CheckCircle2, ChevronRight } from "lucide-react";
+import { FixtureHonestyBanner } from "./FixtureHonestyBanner";
 
 const MOCK_COGNITIVE_PROFILES: CognitiveProfile[] = [
   {
@@ -62,6 +63,7 @@ export const CognitiveSchemeMatcher: React.FC = () => {
 
   return (
     <div className="max-w-7xl mx-auto px-4 py-8 text-white space-y-8">
+      <FixtureHonestyBanner surface="Cognitive scheme matcher" />
       {/* HEADER BANNER */}
       <div className="bg-gradient-to-br from-slate-900 via-slate-900 to-purple-950/60 border-2 border-purple-500/40 rounded-3xl p-6 sm:p-8 shadow-2xl space-y-4">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-6">

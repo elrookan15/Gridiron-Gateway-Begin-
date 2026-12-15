@@ -89,8 +89,26 @@ jobs:
       - name: No Retired Host Pin Gate
         run: npm run test:no-host-pin
 
+      - name: Demo Honesty & Client Credential Gate
+        env:
+          HONESTY_RETIRED_SECRET: ${{ secrets.HONESTY_RETIRED_SECRET }}
+          HONESTY_REQUIRE_SECRET_SCAN: "1"
+        run: npm run test:demo-honesty
+
+      - name: Demo Honesty Secret Scan Red Test
+        env:
+          HONESTY_RETIRED_SECRET: ${{ secrets.HONESTY_RETIRED_SECRET }}
+        run: npm run test:honesty-secret-red
+
       - name: Production Bundle Verification
         run: npm run build
+
+      - name: Demo Honesty Dist Secret Scan
+        env:
+          HONESTY_RETIRED_SECRET: ${{ secrets.HONESTY_RETIRED_SECRET }}
+          HONESTY_REQUIRE_SECRET_SCAN: "1"
+          HONESTY_REQUIRE_DIST: "1"
+        run: npm run test:demo-honesty
 
       - name: Headless Chrome Homepage Smoke
         run: |

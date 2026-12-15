@@ -603,7 +603,7 @@ export const MOCK_SOCIAL_POSTS: SocialPost[] = [
     content: "Blessed and honored to receive a Division I scholarship offer from the University of Texas! Thank you Coach Sarkisian & Coach Milwee for believing in me! #HookEm 🤘🏈",
     likes: 1420,
     retweets: 385,
-    verified: true,
+    verified: false,
     mediaUrl: "https://images.unsplash.com/photo-1508098682722-e99c43a406b2?w=600&auto=format&fit=crop&q=80"
   },
   {
@@ -616,7 +616,7 @@ export const MOCK_SOCIAL_POSTS: SocialPost[] = [
     content: "Finished Spring Combine testing today! 🚀 40-Yard Dash: 4.52s (Laser verified) | Vertical: 36.5\" | Bench: 275 lbs. Work never stops! 📈",
     likes: 890,
     retweets: 120,
-    verified: true,
+    verified: false,
     videoUrl: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4",
     highlightTitle: "4.52s Laser 40-Yard Dash Combine Highlight"
   },
@@ -630,7 +630,7 @@ export const MOCK_SOCIAL_POSTS: SocialPost[] = [
     content: "First semester 3.92 GPA locked in! 📚 Proud to stay locked in academically as well as on the gridiron. #StudentAthlete #ClassOf2026",
     likes: 2150,
     retweets: 45,
-    verified: true,
+    verified: false,
     mediaUrl: "https://images.unsplash.com/photo-1574629810360-7efbbe195018?w=600&auto=format&fit=crop&q=80"
   },
   {
@@ -643,7 +643,7 @@ export const MOCK_SOCIAL_POSTS: SocialPost[] = [
     content: "Huge thanks to Allen High School football community, coaches, and my teammates for an incredible Junior season. Check out my official 2025 Mid-Season Highlight Reel! 🏈🎥",
     likes: 1280,
     retweets: 95,
-    verified: true,
+    verified: false,
     videoUrl: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerEscapes.mp4",
     highlightTitle: "2025 Junior Mid-Season Game Highlights"
   },
@@ -657,7 +657,7 @@ export const MOCK_SOCIAL_POSTS: SocialPost[] = [
     content: "Offseason QB mechanics work with @3QBAcademy. Working on off-platform release angles and pocket movement drill work. 🎯⚡",
     likes: 3100,
     retweets: 180,
-    verified: true,
+    verified: false,
     videoUrl: "https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerFun.mp4",
     highlightTitle: "Off-Platform Throwing Mechanics & Footwork"
   }
@@ -676,7 +676,7 @@ export const INITIAL_COACH_ENDORSEMENTS: CoachEndorsement[] = [
     text: "Caden is the epitome of an elite student-athlete. First one in the fieldhouse at 5:30 AM every day and leading film sessions with our receiving core. His 4.52 speed paired with pre-snap diagnostic processing makes him an instant Power 4 starter.",
     date: "July 24, 2026",
     scoreBonus: 25,
-    verified: true
+    verified: false
   },
   {
     id: "end-2",
@@ -690,7 +690,7 @@ export const INITIAL_COACH_ENDORSEMENTS: CoachEndorsement[] = [
     text: "Evaluated Caden at our Elite Passing Camp in Austin. Extremely fluid hip rotation, elite arm talent on 45-yard deep outs, and phenomenal poise under pressure. High-level leadership character.",
     date: "June 18, 2026",
     scoreBonus: 30,
-    verified: true
+    verified: false
   },
   {
     id: "end-3",
@@ -704,7 +704,7 @@ export const INITIAL_COACH_ENDORSEMENTS: CoachEndorsement[] = [
     text: "Caden proved his Top 250 national caliber status at the Under Armour Regional Combine. Recorded a 4.52 laser 40 and zero turnover balls during 7-on-7 finals against 5-star secondary competition.",
     date: "May 12, 2026",
     scoreBonus: 20,
-    verified: true
+    verified: false
   },
   {
     id: "end-4",
@@ -718,7 +718,7 @@ export const INITIAL_COACH_ENDORSEMENTS: CoachEndorsement[] = [
     text: "Trained Caden on footwork, velocity release angles, and red zone progression. Mechanically polished and possesses NFL-caliber pocket awareness and toughness.",
     date: "April 3, 2026",
     scoreBonus: 15,
-    verified: true
+    verified: false
   }
 ];
 

@@ -2,6 +2,7 @@ import React from "react";
 import { Award, ShieldCheck, Trophy, Eye, CheckCircle2, Flame, MapPin, Sparkles } from "lucide-react";
 import { MOCK_TIMELINE_EVENTS } from "../data/mockData";
 import { TimelineEvent } from "../types";
+import { FixtureHonestyBanner } from "./FixtureHonestyBanner";
 
 export const UnifiedRecruitingTimeline: React.FC = () => {
   const getEventIcon = (type: TimelineEvent["type"]) => {
@@ -22,7 +23,8 @@ export const UnifiedRecruitingTimeline: React.FC = () => {
   };
 
   return (
-    <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-xl">
+    <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-xl space-y-4">
+      <FixtureHonestyBanner surface="Recruiting activity feed" />
       <div className="flex items-center justify-between mb-6 pb-4 border-b border-slate-800">
         <div>
           <h2 className="text-xl font-bold text-white flex items-center gap-2">
@@ -30,11 +32,11 @@ export const UnifiedRecruitingTimeline: React.FC = () => {
             Unified Recruiting Activity Feed
           </h2>
           <p className="text-xs text-slate-400">
-            Chronological audit trail of verified offers, camp milestones, ranking adjustments, and coach interactions.
+            Fixture activity sample. Offers, camps, and coach interactions here are not verified records.
           </p>
         </div>
         <span className="px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-400 text-xs font-mono font-bold border border-emerald-500/20">
-          5 Verified Events
+          Fixture events
         </span>
       </div>
 

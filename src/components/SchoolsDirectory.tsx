@@ -335,17 +335,19 @@ export const SchoolsDirectory: React.FC<SchoolsDirectoryProps> = ({
           <div className="space-y-3">
             <div className="flex flex-wrap items-center gap-2">
               <span className="px-3 py-1 rounded-full bg-lime-500/10 text-lime-400 border border-lime-500/30 text-[10px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow-sm">
-                <Compass className="w-3.5 h-3.5 text-lime-400" /> Live Supabase Program Directory
+                <Compass className="w-3.5 h-3.5 text-lime-400" /> {isDemoMode() ? "Demo Program Directory" : "Live Supabase Program Directory"}
               </span>
               <span className="text-[10px] text-amber-300 font-bold bg-amber-500/10 px-2.5 py-0.5 rounded-full border border-amber-500/30">
-                Production schools · Contacts null until Sidearm/CSV verify
+                {isDemoMode() ? "Demo schools · not production rows" : "Production schools · Contacts null until Sidearm/CSV verify"}
               </span>
             </div>
             <h1 className="text-2xl sm:text-4xl font-black text-white tracking-tight">
               Collegiate Recruiting & Programs Directory
             </h1>
             <p className="text-xs sm:text-sm text-slate-300 max-w-2xl leading-relaxed">
-              Live CFBD/CSV program rows from Postgres. Unpublished athletics contacts render as Contact not verified — never invented.
+              {isDemoMode()
+                ? "Labeled demo program rows. These are not live CFBD/CSV Postgres records."
+                : "Live CFBD/CSV program rows from Postgres. Unpublished athletics contacts render as Contact not verified — never invented."}
             </p>
             <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
               <button

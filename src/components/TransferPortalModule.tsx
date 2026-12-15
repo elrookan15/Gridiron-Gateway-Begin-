@@ -93,7 +93,9 @@ export const TransferPortalModule: React.FC = () => {
               <span className="truncate">NCAA Transfer Portal</span>
             </h2>
             <p className="text-xs text-slate-500 mt-0.5 font-mono">
-              Live tracking of undergraduate and graduate transfers.
+              {isDemoMode()
+                ? "Demo tracking of labeled fixture transfers."
+                : "Live tracking of undergraduate and graduate transfers."}
             </p>
           </div>
           <select

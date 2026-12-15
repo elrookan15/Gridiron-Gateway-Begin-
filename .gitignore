@@ -21,6 +21,9 @@ npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 
+# Local source dump that previously held coach passwords. Do not recommit.
+gridiron_latest_code.txt
+
 # System & IDE files
 .DS_Store
 Thumbs.db

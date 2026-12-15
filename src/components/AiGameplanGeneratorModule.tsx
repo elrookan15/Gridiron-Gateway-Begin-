@@ -12,6 +12,7 @@ import {
   ListOrdered
 } from 'lucide-react';
 import type { OpponentScoutingDossier } from '../types';
+import { FixtureHonestyBanner } from './FixtureHonestyBanner';
 
 const MOCK_OPPONENTS: OpponentScoutingDossier[] = [
   {
@@ -145,6 +146,7 @@ export const AiGameplanGeneratorModule: React.FC = () => {
 
   return (
     <div className="max-w-7xl mx-auto space-y-6">
+      <FixtureHonestyBanner surface="AI gameplan generator" />
       
       {/* Top Banner Header */}
       <div className="relative rounded-2xl bg-gradient-to-r from-purple-950 via-slate-900 to-slate-950 p-6 md:p-8 border border-purple-500/30 overflow-hidden shadow-2xl">

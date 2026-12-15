@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { WeeklyHighlight, Position } from "../types";
 import { INITIAL_TOP_HIGHLIGHTS } from "../data/mockData";
+import { FixtureHonestyBanner } from "./FixtureHonestyBanner";
 import {
   Flame,
   ThumbsUp,
@@ -109,6 +110,7 @@ export const TopWeeklyHighlights: React.FC = () => {
 
   return (
     <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-2xl space-y-6">
+      <FixtureHonestyBanner surface="Weekly highlights" />
       {/* Banner Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-800">
         <div>
@@ -231,7 +233,7 @@ export const TopWeeklyHighlights: React.FC = () => {
                 </button>
 
                 <span className="text-[10px] text-emerald-400 font-bold bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20 flex items-center gap-1">
-                  <ShieldCheck className="w-3 h-3" /> Verified Reel
+                  <ShieldCheck className="w-3 h-3" /> Fixture Reel
                 </span>
               </div>
             </div>

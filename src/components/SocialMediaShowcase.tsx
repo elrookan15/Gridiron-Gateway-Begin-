@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { MOCK_SOCIAL_POSTS } from "../data/mockData";
+import { FixtureHonestyBanner } from "./FixtureHonestyBanner";
 import { SocialPost } from "../types";
 import {
   Heart,
@@ -146,7 +147,7 @@ ${youtubeFilmUrl ? `▶️ YouTube Film: ${youtubeFilmUrl}` : ""}`;
       content: postCaption,
       likes: 1,
       retweets: 0,
-      verified: true,
+      verified: false,
       videoUrl: postVideoUrl || undefined,
       mediaUrl: postMediaUrl || undefined,
       highlightTitle: postHighlightTitle || undefined,
@@ -186,6 +187,7 @@ ${youtubeFilmUrl ? `▶️ YouTube Film: ${youtubeFilmUrl}` : ""}`;
 
   return (
     <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-xl space-y-5">
+      <FixtureHonestyBanner surface="Social and film hub" />
       {/* Header & Social Audit Badge */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-800">
         <div>
@@ -194,7 +196,7 @@ ${youtubeFilmUrl ? `▶️ YouTube Film: ${youtubeFilmUrl}` : ""}`;
               <ShieldCheck className="w-3.5 h-3.5 text-cyan-400" /> Scout Social & Film Hub
             </span>
             <span className="text-[10px] text-emerald-400 font-bold bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/30">
-              Verified Recruit Handles
+              Fixture Recruit Handles
             </span>
           </div>
           <h2 className="text-md font-extrabold text-white mt-1 flex items-center gap-2">
@@ -362,7 +364,7 @@ ${youtubeFilmUrl ? `▶️ YouTube Film: ${youtubeFilmUrl}` : ""}`;
           <div>
             <p className="font-extrabold text-white text-xs">High Work Ethic & Leadership Flags</p>
             <p className="text-[11px] text-slate-400">
-              0 offensive flags • Strong workout film consistency • Verified scout visibility
+              Fixture social sample • not a verified scout review
             </p>
           </div>
         </div>
@@ -372,7 +374,7 @@ ${youtubeFilmUrl ? `▶️ YouTube Film: ${youtubeFilmUrl}` : ""}`;
             <span className="font-black text-white">8.4k Likes</span>
           </div>
           <div>
-            <span className="text-slate-500 block">Verified Coach Reach</span>
+            <span className="text-slate-500 block">Fixture Coach Reach</span>
             <span className="font-black text-emerald-400">142 Coaches</span>
           </div>
         </div>
@@ -430,8 +432,10 @@ ${youtubeFilmUrl ? `▶️ YouTube Film: ${youtubeFilmUrl}` : ""}`;
                     />
                     <div>
                       <div className="flex items-center gap-1.5">
-                        <span className="font-extrabold text-white">{post.authorName}</span>
-                        <CheckCircle2 className="w-3.5 h-3.5 text-cyan-400 fill-cyan-400/20" />
+                        <span className="font-extrabold text-white truncate">{post.authorName}</span>
+                        {post.verified ? (
+                          <CheckCircle2 className="w-3.5 h-3.5 text-cyan-400 fill-cyan-400/20 shrink-0" />
+                        ) : null}
                       </div>
                       <span className="text-[10px] text-slate-400">
                         {post.handle} • {post.timestamp}
@@ -512,7 +516,7 @@ ${youtubeFilmUrl ? `▶️ YouTube Film: ${youtubeFilmUrl}` : ""}`;
                   </div>
 
                   <span className="text-emerald-400 font-bold text-[9px] bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20">
-                    Verified Scout Visible
+                    Fixture sample, not scout-verified
                   </span>
                 </div>
               </div>
@@ -603,7 +607,7 @@ ${youtubeFilmUrl ? `▶️ YouTube Film: ${youtubeFilmUrl}` : ""}`;
                     placeholder="https://www.hudl.com/profile/18293847/caden-carter"
                     className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5 text-xs text-amber-300 focus:outline-none focus:border-amber-500 font-mono font-bold"
                   />
-                  <p className="text-[10px] text-slate-500 mt-1">Official high school game film link evaluated by collegiate staffs.</p>
+                  <p className="text-[10px] text-slate-500 mt-1">Fixture film link for local review. Not evaluated film.</p>
                 </div>
 
                 <div>

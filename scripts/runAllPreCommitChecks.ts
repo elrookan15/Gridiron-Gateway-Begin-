@@ -83,6 +83,10 @@ try {
   execSync("npx tsx src/noHostPinTestSuite.ts", { stdio: "inherit" });
   console.log("");
 
+  console.log("1️⃣8️⃣ Executing Demo Honesty & Client Credential Gate...");
+  execSync("npx tsx src/demoHonestyTestSuite.ts", { stdio: "inherit" });
+  console.log("");
+
   console.log("⚡ ==================================================");
   console.log("🟢 ALL PRE-COMMIT STATUTORY, DIRECTORY, TELEMETRY, FEDEROV & TYPE CHECKS PASSED");
   console.log("⚡ ==================================================");

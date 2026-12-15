@@ -15,6 +15,9 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 | 2026-09-22 | Stripe whsec fail-closed + schema schools DDL split | security / persistence | integration | Active |
 | 2026-12-15 | Strict TypeScript and orphan CI gates | other | qa | Active |
 | 2026-12-15 | Retired host references removed; deploy target TBD | other | devops | Active |
+| 2026-12-15 | SPA test-coach secrets + unlabeled fixture surfaces | security / ui-design-system | frontend | Active |
+| 2026-12-15 | Crackable honesty digest and unconditional fixture labels | security / ui-design-system | frontend | Active |
+| 2026-12-15 | CI honesty secret scan never ran | security | frontend | Active |
 
 ## Entries
 
@@ -142,3 +145,75 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Recurrence Count: 1
 - Status: Active
 - Audit: 2026-12-15, Jonathan, remove retired host from repo docs. No deploy.
+
+## [2026-12-15] SPA test-coach secrets + unlabeled fixture surfaces
+
+- Category: security / ui-design-system
+- Persona: frontend
+- File(s): `src/components/AuthManager.tsx`, `src/components/DemoDataBanner.tsx`, fixture surfaces, `src/demoHonestyTestSuite.ts`
+- Root Cause: Client bundle shipped fillable coach credentials, and mock surfaces used Live/Verified/Production copy while the demo banner scrolled away.
+- Patch: Remove credential UI; sticky demo banner; demo-aware directory copy; FixtureHonestyBanner on unlabeled mock surfaces.
+- Red Test: `npx tsx src/demoHonestyTestSuite.ts` failed on main before the patch (missing banner, credential panel present).
+- Green Test: `npm run test:demo-honesty` passed after the patch.
+- Regression Guard: `test:demo-honesty` in CI and pre-commit.
+- Residual Risk: Gateway Hub dossier copy and coach-board demo labels were not rewritten in this slice. Hosted Auth still may contain old coach users until an operator rotates them. UNVERIFIED.
+- Recurrence Count: 2
+- Status: Active
+
+## [2026-12-15] Repo-wide password dump and unlabeled dossier export
+
+- Category: security / ui-design-system
+- Persona: frontend
+- File(s): `gridiron_latest_code.txt`, `src/demoHonestyTestSuite.ts`, dossier and fixture surfaces
+- Root Cause: PR 74 removed AuthManager secrets but left the password in the tracked source dump, and the honesty gate only read a fixed file list. Hub copy/print and the standalone dossier still said Verified/Official.
+- Patch: Delete the dump, ignore it, grep every tracked file for the retired password, label reachable fixture surfaces, and rewrite dossier export/print copy as fixture data.
+- Red Test: `npx tsx src/demoHonestyTestSuite.ts` failed 22 checks, including the tracked dump and unlabeled dossier.
+- Green Test: `npx tsx src/demoHonestyTestSuite.ts` passed after dossier, social, endorsement, timeline, and hub print labels; `npx tsc --noEmit` and `npm run test:pre-commit` exited 0.
+- Regression Guard: demo honesty suite scans `git ls-files` and the mounted fixture surfaces.
+- Residual Risk: The password remains in git history. Rotation and deletion of hosted coach accounts are Jonathan-side and UNVERIFIED. History rewrite was not performed.
+- Recurrence Count: 1
+- Status: Active
+
+## [2026-12-15] Honesty gate stored the retired password and skipped dist
+
+- Category: security
+- Persona: frontend
+- File(s): `src/demoHonestyTestSuite.ts`, `src/components/AthleteProfileCard.tsx`, `AthleteProfileModal.tsx`, `MultiTenantRoleSelector.tsx`, `RoundBlockTradeEscrowModule.tsx`, `EndorsementSection.tsx`, `.github/workflows/ci.yml`
+- Root Cause: The honesty suite rebuilt the retired coach password from fragments and skipped itself. Files over 2MB were skipped, `dist` was not scanned, and print/modal/persona/escrow surfaces still used Verified copy. Endorsements marked themselves verified.
+- Patch: Detect the secret by SHA-256 window and by hashing concatenated string literals. Scan every tracked file and the built bundle. Label the print footer and the previously missed fixture surfaces. Client-created endorsements stay unverified.
+- Red Test: A stale `dist/assets/index-vLFhEMu_.js` failed the new gate with two digest window hits. The previous suite did not scan `dist`.
+- Green Test: After `npm run build`, `HONESTY_REQUIRE_DIST=1 npx tsx src/demoHonestyTestSuite.ts` and `npx tsc --noEmit` exited 0.
+- Regression Guard: CI reruns the honesty suite after the production build with `HONESTY_REQUIRE_DIST=1`.
+- Residual Risk: The password remains in git history. Rotation and hosted-account deletion stay Jonathan-side UNVERIFIED.
+- Recurrence Count: 1
+- Status: Active
+
+## [2026-12-15] Crackable honesty digest and unconditional fixture labels
+
+- Category: security / ui-design-system
+- Persona: frontend
+- File(s): `src/demoHonestyTestSuite.ts`, `src/data/mockData.ts`, `src/components/AthleteProfileModal.tsx`, `src/components/SocialMediaShowcase.tsx`
+- Root Cause: Seed endorsements and social posts were `verified: true` under copy that said they were not verified. The profile modal labeled live Supabase dossier rows as fixture data. The honesty gate stored an unsalted SHA-256 plus secret length, which is an offline cracking oracle while hosted rotation is unverified, and the fragment join only hashed concatenations of a fixed length.
+- Patch: Seed rows and new social posts stay unverified, and the verified mark renders only when `post.verified`. Fixture modal copy renders only when `isDemoMode()`. The digest, length, and hash window are removed. Byte detection runs only when `HONESTY_RETIRED_SECRET` is supplied, and the scan normalizes escapes, adjacent literals, base64, char codes, and reversed text.
+- Red Test: With a probe secret, raw, split-literal, unicode-escape, base64, `fromCharCode`, and reversed reconstructions each failed the suite. `HONESTY_REQUIRE_SECRET_SCAN=1` without the env secret failed closed.
+- Green Test: `npm run test:demo-honesty`, `HONESTY_REQUIRE_DIST=1 npm run test:demo-honesty`, `npm run lint`, and `npm run test:pre-commit` exited 0. The probe secret absent from the tree passed the operator scan.
+- Regression Guard: Honesty suite checks seed `verified: true`, demo-gated modal labels, and absence of a stored digest. Dist scan remains in CI.
+- Residual Risk: GitHub Actions does not currently supply `HONESTY_RETIRED_SECRET`, so CI does not byte-scan for the retired password. Hosted account rotation is UNVERIFIED. `getAthleteProfileFull` still has no demo fixture branch, so the modal body was not renderable without Supabase in this environment.
+- Recurrence Count: 1
+- Status: Active
+- Audit: 2026-12-15, Jonathan, round-3 honesty fixes. Do not merge.
+
+## [2026-12-15] CI honesty secret scan never ran
+
+- Category: security
+- Persona: frontend
+- File(s): `.github/workflows/ci.yml`, `src/demoHonestyTestSuite.ts`, `scripts/honestySecretScanRedTest.ts`, `src/components/AthleteProfileModal.tsx`, `src/services/schoolsApi.ts`, `src/types.ts`, `src/components/RoundBlockTradeEscrowModule.tsx`
+- Root Cause: CI never supplied `HONESTY_RETIRED_SECRET` or `HONESTY_REQUIRE_SECRET_SCAN=1`. With the secret unset, tracked hits stayed empty and `distHits` was hardcoded to `[]`, so both secret checks passed without scanning. The modal labeled rows from `isDemoMode()` while `getAthleteProfileFull` always reads Supabase. Literal joins stopped at 12 fragments, and comment, hex, and base64url reconstructions were not joined.
+- Patch: CI references `secrets.HONESTY_RETIRED_SECRET` and requires the scan. A missing secret fails closed. An unset local scan prints SKIP instead of PASS. The modal labels from `AthleteFullProfile.provenance`. RoundBlock toasts say the action stayed local. The scan joins every literal, comment body, hex token, and base64url token.
+- Red Test: `HONESTY_REQUIRE_SECRET_SCAN=1` without the secret failed. `npm run test:honesty-secret-red` without the secret failed. With the history-recovered retired value, raw, 13-literal, base64url, hex, and comment-fragment fixtures each made the suite exit non-zero.
+- Green Test: With that value, `HONESTY_REQUIRE_SECRET_SCAN=1 npm run test:demo-honesty` exited 0. Unset local `npm run test:demo-honesty` exited 0 and printed SKIP for both secret scans. `npx tsc --noEmit` exited 0.
+- Regression Guard: CI runs the required scan, the red test, and the post-build dist scan.
+- Residual Risk: Whether the GitHub Actions secret is configured is unverified; `gh secret list` failed. Hosted password rotation is unverified. The scan does not execute source, decrypt ciphertext, or follow network fetches.
+- Recurrence Count: 1
+- Status: Active
+- Audit: 2026-12-15, Jonathan, NACHO round-3 review. Do not merge.

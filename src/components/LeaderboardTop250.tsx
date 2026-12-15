@@ -199,7 +199,9 @@ export const LeaderboardTop250: React.FC = () => {
             Top 250 National Football Recruits
           </h1>
           <p className="text-xs text-slate-400 mt-0.5">
-            Live rankings from verified TrueSpeed, Cognition, and star ratings — CFBD program affinity for offer signals.
+            {isDemoMode()
+              ? "Demo rankings from labeled fixture TrueSpeed, Cognition, and star ratings."
+              : "Live rankings from verified TrueSpeed, Cognition, and star ratings — CFBD program affinity for offer signals."}
           </p>
         </div>
 

@@ -1,6 +1,7 @@
 import React from "react";
 import { MultiTenantUser, UserRole } from "../types";
 import { ShieldCheck, UserCheck, Briefcase, Award, Lock, Sparkles, ChevronDown } from "lucide-react";
+import { FixtureHonestyBanner } from "./FixtureHonestyBanner";
 
 export const MOCK_MULTI_TENANT_USERS: MultiTenantUser[] = [
   {
@@ -69,7 +70,7 @@ export const MOCK_MULTI_TENANT_USERS: MultiTenantUser[] = [
       canAccessFilmStudio: false,
       canAccessEscrow: false,
       canSendMessages: true,
-      dashboardBadgeText: "Verified Recruiter Dossier & Offer Tracker",
+      dashboardBadgeText: "Fixture dossier and offer tracker",
     },
   },
 ];
@@ -85,6 +86,9 @@ export const MultiTenantRoleSelector: React.FC<MultiTenantRoleSelectorProps> = (
 }) => {
   return (
     <div className="bg-slate-900/90 border-b border-slate-800 px-4 py-2 text-xs">
+      <div className="max-w-7xl mx-auto mb-2">
+        <FixtureHonestyBanner surface="persona switcher" />
+      </div>
       <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
         {/* Active Role Info */}
         <div className="flex items-center gap-3">
