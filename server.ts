@@ -40,7 +40,15 @@ import type {
 } from "./src/types";
 import { canReleaseNilEscrow } from "./src/lib/rallySafeReleaseGate";
 import { verifySupabaseAccessToken } from "./src/lib/supabaseJwt";
-import { campaignReleaseAllowed, isSidearmDirectoryUrl, requireApiAuthorization } from "./src/apiAuthorization";
+import {
+  authorizeBioscanUpgrade,
+  bioscanUpgradeLogPath,
+  campaignReleaseAllowed,
+  campaignsForSchool,
+  isSidearmDirectoryUrl,
+  parentConsentsForPrincipal,
+  requireApiAuthorization,
+} from "./src/apiAuthorization";
 import {
   isDirectoryPostgresConfigured,
   persistCoachesToPostgres,
@@ -350,6 +358,11 @@ app.get("/api/health", (_req, res) => {
 // All other /api routes require Bearer token when configured
 app.use("/api", (req, res, next) => {
   if (req.path === "/health") return next();
+  preAuthRateLimit(req, res, next);
+});
+
+app.use("/api", (req, res, next) => {
+  if (req.path === "/health") return next();
   // Webhooks use their own secret middleware (mounted below before this would re-auth).
   // Express strips the mount prefix, so path is relative to /api.
   if (
@@ -368,6 +381,7 @@ app.use("/api", (req, res, next) => {
   });
 });
 
+const preAuthRateLimit = createRateLimiter({ windowMs: 60_000, max: 120, name: "pre-auth" });
 const adminRateLimit = createRateLimiter({ windowMs: 60_000, max: 10, name: "admin-ingest" });
 
 // ============================================================================
@@ -720,8 +734,8 @@ interface ParentConsentDbRecord {
   parentEmail: string;
   consentScope: string[];
   nilEscrowDisclosureAcknowledged: boolean;
-  minorSafetyStatus: "COPPA_FERPA_VERIFIED";
-  coppaComplianceStatus: "COPPA / FERPA Verified";
+  minorSafetyStatus: "COPPA_FERPA_VERIFIED" | "PENDING_PARENT_VERIFICATION";
+  coppaComplianceStatus: "COPPA / FERPA Verified" | "Pending parent verification";
   timestamp: string;
 }
 
@@ -867,9 +881,11 @@ app.post("/api/v1/compliance/parent-consent", mutateRateLimit, (req, res) => {
       });
     }
 
+    const caller = req as import("./src/serverSecurity").AuthenticatedApiRequest;
+    const athleteRequest = caller.gatewayRole === "ATHLETE_RECRUIT";
     const record: ParentConsentDbRecord = {
       id: `consent_${Date.now()}`,
-      athleteId,
+      athleteId: athleteRequest && caller.gatewayUserId ? caller.gatewayUserId : athleteId,
       athleteName,
       parentName,
       parentEmail: parentEmail.toLowerCase(),
@@ -877,8 +893,8 @@ app.post("/api/v1/compliance/parent-consent", mutateRateLimit, (req, res) => {
         ? consentScope.filter((s: unknown) => typeof s === "string")
         : ["Messaging Consent", "NIL Escrow Authorization"],
       nilEscrowDisclosureAcknowledged: true,
-      minorSafetyStatus: "COPPA_FERPA_VERIFIED",
-      coppaComplianceStatus: "COPPA / FERPA Verified",
+      minorSafetyStatus: athleteRequest ? "PENDING_PARENT_VERIFICATION" : "COPPA_FERPA_VERIFIED",
+      coppaComplianceStatus: athleteRequest ? "Pending parent verification" : "COPPA / FERPA Verified",
       timestamp: new Date().toISOString(),
     };
 
@@ -890,7 +906,7 @@ app.post("/api/v1/compliance/parent-consent", mutateRateLimit, (req, res) => {
       consentId: record.id,
       coppaComplianceStatus: record.coppaComplianceStatus,
       minorSafetyStatus: record.minorSafetyStatus,
-      safetyStatus: "CONSENT_GRANTED",
+      safetyStatus: athleteRequest ? "CONSENT_PENDING" : "CONSENT_GRANTED",
       athleteId: record.athleteId,
       athleteName: record.athleteName,
       parentName: record.parentName,
@@ -908,8 +924,14 @@ app.post("/api/v1/compliance/parent-consent", mutateRateLimit, (req, res) => {
   }
 });
 
-app.get("/api/v1/compliance/parent-consent", (_req, res) => {
-  res.json({ total: PARENT_CONSENT_DB.length, consents: PARENT_CONSENT_DB });
+app.get("/api/v1/compliance/parent-consent", (req, res) => {
+  const caller = req as import("./src/serverSecurity").AuthenticatedApiRequest;
+  const consents = parentConsentsForPrincipal(
+    PARENT_CONSENT_DB,
+    caller.gatewayRole ?? null,
+    caller.gatewayUserId ?? null,
+  );
+  res.json({ total: consents.length, consents });
 });
 
 app.post("/api/compliance/run-tests", mutateRateLimit, (_req, res) => {
@@ -1206,14 +1228,16 @@ app.post("/api/v1/rallysafe/campaigns", mutateRateLimit, async (req, res) => {
   });
 });
 
-app.get("/api/v1/rallysafe/campaigns", async (_req, res) => {
+app.get("/api/v1/rallysafe/campaigns", async (req, res) => {
   const fromPg = await listEscrowCampaigns();
   const source = fromPg.length > 0 ? fromPg : ESCROW_CAMPAIGNS_DB;
+  const callerSchool = (req as import("./src/serverSecurity").AuthenticatedApiRequest).gatewaySchoolId ?? null;
+  const scoped = campaignsForSchool(source, callerSchool);
   return res.json({
     plane: "THIRD_PARTY_NIL_GO",
     excludedPlane: "INSTITUTIONAL_CAPS",
     source: fromPg.length > 0 ? "postgres" : "memory",
-    campaigns: source
+    campaigns: scoped
       .filter((c) => c.regulatoryPlane === "THIRD_PARTY_NIL_GO")
       .map((c) => toNilEscrowCampaign(c as EscrowCampaign)),
   });
@@ -1509,34 +1533,28 @@ async function startServer() {
         .split(",")
         .map((part) => part.trim())
         .find(Boolean) || "";
-      const token = protocolToken || requestUrl.searchParams.get("jwt") || "";
-      const opsToken = process.env.API_ACCESS_TOKEN?.trim();
+      const queryToken = requestUrl.searchParams.get("jwt") || requestUrl.searchParams.get("access_token") || "";
       const isProd = process.env.NODE_ENV === "production";
 
-      if (opsToken && token && safeEqual(token, opsToken)) {
-        wss.handleUpgrade(request, socket, head, (ws) => {
-          wss.emit("connection", ws, request);
-        });
-        return;
-      }
-
-      if (!token) {
-        if (!isProd && !opsToken) {
-          wss.handleUpgrade(request, socket, head, (ws) => {
-            wss.emit("connection", ws, request);
-          });
-          return;
-        }
+      if (queryToken || !protocolToken) {
         socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
         socket.destroy();
         return;
       }
 
-      const verified = await verifySupabaseAccessToken(token);
-      if (verified.ok === false) {
-        socket.write(verified.reason === "unconfigured" && isProd
+      const verified = await verifySupabaseAccessToken(protocolToken);
+      const decision = authorizeBioscanUpgrade({
+        pathname: requestUrl.pathname,
+        protocolToken,
+        queryToken,
+        role: verified.ok ? verified.gatewayRole : null,
+        userId: verified.ok ? verified.userId : null,
+        verified: verified.ok === true,
+      });
+      if (!decision.ok) {
+        socket.write(verified.ok === false && verified.reason === "unconfigured" && isProd
           ? "HTTP/1.1 503 Service Unavailable\r\n\r\n"
-          : "HTTP/1.1 401 Unauthorized\r\n\r\n");
+          : `HTTP/1.1 ${decision.status === 403 ? "403 Forbidden" : "401 Unauthorized"}\r\n\r\n`);
         socket.destroy();
         return;
       }
@@ -1552,7 +1570,7 @@ async function startServer() {
 
   wss.on("connection", (ws, request) => {
     ACTIVE_WS_CLIENTS.add(ws);
-    console.log(`[BioScan WebSocket] Client connected on ${request.url}`);
+    console.log(`[BioScan WebSocket] Client connected on ${bioscanUpgradeLogPath(request.url || "")}`);
 
     ws.send(
       JSON.stringify({

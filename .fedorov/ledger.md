@@ -172,3 +172,17 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Residual Risk: Live hosted JWTs and school_id claims are UNVERIFIED. Seeded escrow campaigns without schoolId cannot be released. HTTP role denial with a real user token was not exercised.
 - Recurrence Count: 1
 - Status: Active
+
+## [2026-12-15] Express authz left consent, aliases, sockets, and tenant lists open
+
+- Category: security
+- Persona: integration
+- File(s): `src/apiAuthorization.ts`, `src/serverSecurity.ts`, `src/lib/supabaseJwt.ts`, `server.ts`, `src/spaExpressAuthzTestSuite.ts`
+- Root Cause: Any athlete could read every parent-consent row and stamp verified consent. A matching `schoolId` hid a spoofed `school_id`. BioScan accepted any verified user, stayed open without a token outside production, and logged `?jwt=`. Auth ran before any rate limit, and `getUser` had no timeout. Omitting `schoolId` skipped the tenant check, and the campaign list returned every tenant.
+- Patch: Athletes read only their own consent rows and can record only pending consent. Every identity alias must match the JWT, then handlers receive the JWT identity. BioScan uses the same verified role check, rejects query tokens, and logs the path only. A pre-auth limiter and a 4s verifier timeout fail closed. Campaign lists keep only the caller school.
+- Red Test: Before the patch, a coach body with `schoolId` cfbd-1 and `school_id` cfbd-9 was allowed, and an athlete GET of parent consent was allowed with no self filter.
+- Green Test: `npx tsx src/spaExpressAuthzTestSuite.ts` passed alias, consent filter, campaign scope, websocket, rate-limit, and verifier-timeout checks.
+- Regression Guard: `test:spa-express-auth`.
+- Residual Risk: Live JWTs and `school_id` claims remain UNVERIFIED. Campaign rows without `schoolId` are omitted from the tenant list.
+- Recurrence Count: 1
+- Status: Active

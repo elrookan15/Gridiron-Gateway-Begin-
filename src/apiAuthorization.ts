@@ -51,7 +51,7 @@ const POLICIES: readonly RoutePolicy[] = [
   { methods: ["GET"], pattern: "/api/compliance/recruiting-periods", roles: ALL_ROLES, ops: false, schoolScoped: false, athleteSelf: false },
   { methods: ["POST"], pattern: "/api/v1/combines/laser-readings", roles: COACHES, ops: false, schoolScoped: true, athleteSelf: false },
   { methods: ["GET"], pattern: "/api/v1/combines/laser-entries", roles: STAFF, ops: false, schoolScoped: false, athleteSelf: false },
-  { methods: ["POST"], pattern: "/api/v1/compliance/parent-consent", roles: ["ATHLETE_RECRUIT"], ops: false, schoolScoped: false, athleteSelf: true },
+  { methods: ["POST"], pattern: "/api/v1/compliance/parent-consent", roles: ["ATHLETE_RECRUIT", "COMPLIANCE_OFFICER"], ops: false, schoolScoped: false, athleteSelf: true },
   { methods: ["GET"], pattern: "/api/v1/compliance/parent-consent", roles: ["COMPLIANCE_OFFICER", "ATHLETE_RECRUIT"], ops: false, schoolScoped: false, athleteSelf: false },
   { methods: ["POST"], pattern: "/api/compliance/run-tests", roles: ["COMPLIANCE_OFFICER"], ops: false, schoolScoped: false, athleteSelf: false },
   { methods: ["POST"], pattern: "/api/ai/draft-email", roles: COACHES, ops: false, schoolScoped: true, athleteSelf: false },
@@ -134,26 +134,104 @@ function scrapeUrlsAllowed(req: Request): boolean {
   });
 }
 
-function schoolClaim(req: Request): string {
+const SCHOOL_KEYS = ["schoolId", "school_id"] as const;
+const ATHLETE_KEYS = ["athleteId", "athlete_id", "recruit_id", "recruitId"] as const;
+
+function fieldValues(req: Request, keys: readonly string[]): string[] {
   const body = bodyRecord(req);
-  const query = req.query ?? {};
-  return (
-    textField(body.schoolId) ||
-    textField(body.school_id) ||
-    textField(query.school_id) ||
-    textField(query.schoolId)
-  );
+  const query = (req.query ?? {}) as Record<string, unknown>;
+  const params = (req.params ?? {}) as Record<string, unknown>;
+  const values: string[] = [];
+  for (const key of keys) {
+    for (const source of [body, query, params]) {
+      const value = textField(source[key]);
+      if (value) values.push(value);
+    }
+  }
+  return values;
 }
 
-function athleteClaim(req: Request): string {
+function schoolClaims(req: Request): string[] {
+  return fieldValues(req, SCHOOL_KEYS);
+}
+
+function athleteClaims(req: Request): string[] {
+  return fieldValues(req, ATHLETE_KEYS);
+}
+
+/** Overwrite client identity aliases with the verified JWT claims. */
+export function bindJwtIdentity(req: Request): void {
+  const principal = principalFromRequest(req);
   const body = bodyRecord(req);
-  const params = req.params ?? {};
-  return (
-    textField(body.athleteId) ||
-    textField(body.athlete_id) ||
-    textField(body.recruit_id) ||
-    textField(params.athleteId)
-  );
+  if (principal.schoolId) {
+    body.schoolId = principal.schoolId;
+    body.school_id = principal.schoolId;
+  }
+  if (principal.role === "ATHLETE_RECRUIT" && principal.userId) {
+    body.athleteId = principal.userId;
+    body.athlete_id = principal.userId;
+    body.recruit_id = principal.userId;
+  }
+  if ((principal.role === "HEAD_COACH_GM" || principal.role === "POSITION_COACH") && principal.userId) {
+    body.coach_id = principal.userId;
+    body.coachId = principal.userId;
+  }
+  req.body = body;
+}
+
+export function parentConsentsForPrincipal<T extends { athleteId: string }>(
+  records: readonly T[],
+  role: string | null,
+  userId: string | null,
+): T[] {
+  if (role === "COMPLIANCE_OFFICER") return [...records];
+  if (role === "ATHLETE_RECRUIT" && userId) return records.filter((record) => record.athleteId === userId);
+  return [];
+}
+
+export function campaignsForSchool<T>(
+  campaigns: readonly T[],
+  schoolId: string | null,
+): T[] {
+  if (!schoolId) return [];
+  return campaigns.filter((campaign) => {
+    const row = campaign as { schoolId?: string };
+    return row.schoolId === schoolId;
+  });
+}
+
+export interface BioscanUpgradeInput {
+  pathname: string;
+  protocolToken: string;
+  queryToken: string;
+  role: string | null;
+  userId: string | null;
+  verified: boolean;
+}
+
+export function authorizeBioscanUpgrade(input: BioscanUpgradeInput): { ok: boolean; status: number } {
+  if (input.queryToken) return { ok: false, status: 401 };
+  if (!input.protocolToken || !input.verified || !input.userId || !input.role) {
+    return { ok: false, status: 401 };
+  }
+  const athleteId = input.pathname.split("/").filter(Boolean).at(-1) ?? "";
+  if (!athleteId || athleteId === "stream") return { ok: false, status: 403 };
+  if (input.role === "ATHLETE_RECRUIT" && athleteId !== input.userId) {
+    return { ok: false, status: 403 };
+  }
+  if (
+    input.role !== "ATHLETE_RECRUIT" &&
+    input.role !== "HEAD_COACH_GM" &&
+    input.role !== "POSITION_COACH" &&
+    input.role !== "COMPLIANCE_OFFICER"
+  ) {
+    return { ok: false, status: 403 };
+  }
+  return { ok: true, status: 101 };
+}
+
+export function bioscanUpgradeLogPath(rawUrl: string): string {
+  return (rawUrl.split("?")[0] || "/api/v1/bioscan/stream").replace(/\/+$/, "") || "/api/v1/bioscan/stream";
 }
 
 export function campaignReleaseAllowed(campaignSchoolId: string | undefined, jwtSchoolId: string | null): boolean {
@@ -190,17 +268,25 @@ export function evaluateApiAuthorization(req: Request): AuthzDecision {
     if (!principal.schoolId) {
       return deny(403, "TENANT_REQUIRED", "A server-set school_id claim is required.");
     }
-    const claimedSchool = schoolClaim(req);
-    if (claimedSchool && claimedSchool !== principal.schoolId) {
+    const claimedSchools = schoolClaims(req);
+    if (claimedSchools.some((school) => school !== principal.schoolId)) {
       return deny(403, "TENANT_MISMATCH", "school_id does not match the caller tenant.");
     }
   }
 
+  if (schoolClaims(req).length > 1 && new Set(schoolClaims(req)).size > 1) {
+    return deny(403, "TENANT_MISMATCH", "school identity aliases must agree.");
+  }
+
   if (policy.athleteSelf && principal.role === "ATHLETE_RECRUIT") {
-    const claimedAthlete = athleteClaim(req);
-    if (!claimedAthlete || claimedAthlete !== principal.userId) {
+    const claimedAthletes = athleteClaims(req);
+    if (claimedAthletes.length === 0 || claimedAthletes.some((athlete) => athlete !== principal.userId)) {
       return deny(403, "ATHLETE_MISMATCH", "Athletes may act only on their own athlete id.");
     }
+  }
+
+  if (athleteClaims(req).length > 1 && new Set(athleteClaims(req)).size > 1) {
+    return deny(403, "ATHLETE_MISMATCH", "athlete identity aliases must agree.");
   }
 
   if (path === "/api/messages/send" && principal.role !== "ATHLETE_RECRUIT") {
@@ -232,6 +318,7 @@ export function evaluateApiAuthorization(req: Request): AuthzDecision {
 export function requireApiAuthorization(req: Request, res: Response, next: NextFunction): void {
   const decision = evaluateApiAuthorization(req);
   if (decision.ok) {
+    bindJwtIdentity(req);
     next();
     return;
   }

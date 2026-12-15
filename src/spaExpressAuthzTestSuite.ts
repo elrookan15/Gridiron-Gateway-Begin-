@@ -6,12 +6,18 @@
 import type { NextFunction, Request, Response } from "express";
 import {
   evaluateApiAuthorization,
+  authorizeBioscanUpgrade,
+  bindJwtIdentity,
+  bioscanUpgradeLogPath,
   campaignReleaseAllowed,
+  campaignsForSchool,
+  parentConsentsForPrincipal,
   requireApiAuthorization,
 } from "./apiAuthorization";
 import {
   apiAuthGate,
   requireApiAuth,
+  createRateLimiter,
   setAccessTokenVerifierForTests,
   type AuthenticatedApiRequest,
 } from "./serverSecurity";
@@ -235,10 +241,121 @@ async function main(): Promise<void> {
   );
   check("ops scrape accepts a public https athletics URL", allowedScrape.nextCalled);
 
+  const dualSchool = invokeAuthz(
+    fakeReq({
+      method: "POST",
+      path: "/api/messages/send",
+      role: "HEAD_COACH_GM",
+      userId: "coach-1",
+      schoolId: "cfbd-1",
+      body: { coach_id: "coach-1", recruit_id: "athlete-1", schoolId: "cfbd-1", school_id: "cfbd-9" },
+    }),
+  );
+  check("matching schoolId cannot hide a spoofed school_id", dualSchool.status === 403 && !dualSchool.nextCalled);
+
+  const dualAthlete = invokeAuthz(
+    fakeReq({
+      method: "POST",
+      path: "/api/messages/send",
+      role: "ATHLETE_RECRUIT",
+      userId: "athlete-1",
+      schoolId: null,
+      body: { athleteId: "athlete-1", recruit_id: "athlete-9", coach_id: "coach-1" },
+    }),
+  );
+  check("athlete cannot spoof recruit_id beside a matching athleteId", dualAthlete.status === 403 && !dualAthlete.nextCalled);
+
+  const omittedTenant = fakeReq({
+    method: "POST",
+    path: "/api/v1/compliance/messaging-clearance",
+    role: "HEAD_COACH_GM",
+    userId: "coach-1",
+    schoolId: "cfbd-1",
+    body: { coachId: "coach-1", athleteId: "athlete-1" },
+  });
+  const omittedDecision = invokeAuthz(omittedTenant);
+  bindJwtIdentity(omittedTenant);
+  check(
+    "omitted school is bound to the JWT tenant",
+    omittedDecision.nextCalled && (omittedTenant.body as { schoolId?: string }).schoolId === "cfbd-1",
+  );
+
+  const visibleConsents = parentConsentsForPrincipal(
+    [{ athleteId: "athlete-1" }, { athleteId: "athlete-2" }],
+    "ATHLETE_RECRUIT",
+    "athlete-1",
+  );
+  check("athlete reads only own parent-consent rows", visibleConsents.length === 1 && visibleConsents[0]?.athleteId === "athlete-1");
+
+  const scopedCampaigns = campaignsForSchool(
+    [{ schoolId: "cfbd-1" }, { schoolId: "cfbd-9" }, {}],
+    "cfbd-1",
+  );
+  check("campaign list drops other tenants and rows with no school", scopedCampaigns.length === 1);
+
+  const queryJwt = authorizeBioscanUpgrade({
+    pathname: "/api/v1/bioscan/stream/athlete-1",
+    protocolToken: "user-jwt",
+    queryToken: "user-jwt",
+    role: "HEAD_COACH_GM",
+    userId: "coach-1",
+    verified: true,
+  });
+  check("websocket rejects a token in the query string", queryJwt.status === 401 && !queryJwt.ok);
+
+  const athleteStream = authorizeBioscanUpgrade({
+    pathname: "/api/v1/bioscan/stream/athlete-9",
+    protocolToken: "user-jwt",
+    queryToken: "",
+    role: "ATHLETE_RECRUIT",
+    userId: "athlete-1",
+    verified: true,
+  });
+  check("athlete cannot open another athlete BioScan stream", athleteStream.status === 403 && !athleteStream.ok);
+
+  const staffStream = authorizeBioscanUpgrade({
+    pathname: "/api/v1/bioscan/stream/athlete-9",
+    protocolToken: "user-jwt",
+    queryToken: "",
+    role: "POSITION_COACH",
+    userId: "coach-2",
+    verified: true,
+  });
+  check("position coach may open a BioScan stream", staffStream.ok);
+
+  check(
+    "websocket log path drops the query string",
+    bioscanUpgradeLogPath("/api/v1/bioscan/stream/bio-1?jwt=secret-token") === "/api/v1/bioscan/stream/bio-1",
+  );
+
   check(
     "escrow release requires matching campaign tenant",
     campaignReleaseAllowed("cfbd-1", "cfbd-1") && !campaignReleaseAllowed(undefined, "cfbd-1") && !campaignReleaseAllowed("cfbd-2", "cfbd-1"),
   );
+
+  const limiter = createRateLimiter({ windowMs: 60_000, max: 2, name: "pre-auth-test" });
+  let limitedStatus = 200;
+  let limitedNext = 0;
+  const limitRes = {
+    status(code: number) {
+      limitedStatus = code;
+      return this;
+    },
+    json() {
+      return this;
+    },
+  } as unknown as Response;
+  const limitReq = { ip: "203.0.113.8" } as Request;
+  limiter(limitReq, limitRes, () => {
+    limitedNext += 1;
+  });
+  limiter(limitReq, limitRes, () => {
+    limitedNext += 1;
+  });
+  limiter(limitReq, limitRes, () => {
+    limitedNext += 1;
+  });
+  check("pre-auth rate limiter rejects the third request", limitedNext === 2 && limitedStatus === 429);
 
   const previousNodeEnv = process.env.NODE_ENV;
   const previousToken = process.env.API_ACCESS_TOKEN;
@@ -300,6 +417,35 @@ async function main(): Promise<void> {
   check(
     "async auth rejection is forwarded to next",
     rejected instanceof Error && rejected.message === "verifier exploded" && !gateNext,
+  );
+
+  setAccessTokenVerifierForTests(
+    () =>
+      new Promise(() => {
+        /* never resolves */
+      }),
+  );
+  const timeoutStarted = Date.now();
+  let timeoutStatus = 200;
+  let timeoutNext = false;
+  await requireApiAuth(
+    { headers: { authorization: "Bearer hung-jwt" } } as Request,
+    {
+      status(code: number) {
+        timeoutStatus = code;
+        return this;
+      },
+      json() {
+        return this;
+      },
+    } as unknown as Response,
+    () => {
+      timeoutNext = true;
+    },
+  );
+  check(
+    "hung JWT verifier times out closed",
+    timeoutStatus === 401 && !timeoutNext && Date.now() - timeoutStarted < 6000,
   );
 
   setAccessTokenVerifierForTests(null);

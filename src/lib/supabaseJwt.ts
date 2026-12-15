@@ -27,7 +27,16 @@ export async function verifySupabaseAccessToken(token: string): Promise<Supabase
   const client = createClient(config.url, config.anonKey, {
     auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
   });
-  const { data, error } = await client.auth.getUser(token);
+  const timeoutMs = 4000;
+  const lookup = client.auth.getUser(token);
+  const timed = await Promise.race([
+    lookup,
+    new Promise<never>((_, reject) => {
+      setTimeout(() => reject(new Error("jwt verifier timeout")), timeoutMs);
+    }),
+  ]).catch(() => null);
+  if (!timed) return { ok: false, reason: "invalid" };
+  const { data, error } = timed;
   if (error || !data.user) return { ok: false, reason: "invalid" };
 
   const roleValue = data.user.app_metadata?.gateway_role;

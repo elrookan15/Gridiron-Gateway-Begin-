@@ -97,7 +97,12 @@ export async function requireApiAuth(req: Request, res: Response, next: NextFunc
     return;
   }
 
-  const verified = await accessTokenVerifier(token);
+  const verified = await Promise.race([
+    accessTokenVerifier(token),
+    new Promise<SupabaseJwtResult>((resolve) => {
+      setTimeout(() => resolve({ ok: false, reason: "invalid" }), 4000);
+    }),
+  ]);
   if (verified.ok === false) {
     res.status(verified.reason === "unconfigured" ? 503 : 401).json({
       error: verified.reason === "unconfigured" ? "AUTH_NOT_CONFIGURED" : "UNAUTHORIZED",
