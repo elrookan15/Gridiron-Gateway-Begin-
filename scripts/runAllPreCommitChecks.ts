@@ -1,4 +1,6 @@
 import { execSync } from "child_process";
+import fs from "node:fs";
+import path from "node:path";
 
 console.log("⚡ ==================================================");
 console.log("⚡ GRIDIRON GATEWAY, CAPGM & RALLYSAFE PRE-COMMIT SUITE");
@@ -65,7 +67,19 @@ try {
   execSync("npx tsx src/schemaSqlIntegrityTestSuite.ts", { stdio: "inherit" });
   console.log("");
 
-  console.log("1️⃣6️⃣ Executing No Retired Host Pin Gate...");
+  console.log("1️⃣6️⃣ Executing demo mode, NIL valuation, NCAA clearance, ASP, and orphan gates...");
+  execSync("npm run test:demo-mode", { stdio: "inherit" });
+  execSync("npm run test:nil-valuation", { stdio: "inherit" });
+  execSync("npm run test:ncaa-clearance", { stdio: "inherit" });
+  const aspVitest = path.join(process.cwd(), "packages/ncaa-recruiting-auditor/node_modules/vitest");
+  if (!fs.existsSync(aspVitest)) {
+    execSync("npm ci --prefix packages/ncaa-recruiting-auditor", { stdio: "inherit" });
+  }
+  execSync("npm run test:ncaa-auditor-asp", { stdio: "inherit" });
+  execSync("npm run test:ci-orphans", { stdio: "inherit" });
+  console.log("");
+
+  console.log("1️⃣7️⃣ Executing No Retired Host Pin Gate...");
   execSync("npx tsx src/noHostPinTestSuite.ts", { stdio: "inherit" });
   console.log("");
 

@@ -559,6 +559,9 @@ app.post("/api/messages/send", mutateRateLimit, async (req, res) => {
   }
 
   const safeText = clampMessageText(message_text);
+  if (safeText === undefined) {
+    return res.status(400).json({ error: "Missing message_text." });
+  }
 
   const messagingGate = await executeAndLogComplianceGate({
     schoolId: typeof req.body?.school_id === "string" ? req.body.school_id : "unspecified",
@@ -648,7 +651,7 @@ app.post("/api/v1/compliance/messaging-clearance", mutateRateLimit, async (req, 
     athleteId,
     athleteAge,
     hasParentalConsent: body.hasParentalConsent === true,
-    messagePayload: clampMessageText(messagePayload),
+    messagePayload: clampMessageText(messagePayload) ?? "",
     actionType,
     evalDate: typeof body.evalDate === "string" ? body.evalDate : undefined,
   });

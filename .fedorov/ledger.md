@@ -13,6 +13,7 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 | 2026-09-22 | ASP fail-closed CodeRabbit majors (HALT/tz/slice) | compliance | integration | Active |
 | 2026-09-22 | Health audit baseline (CI Cursor/** + orphan suites) | other | qa | Active — see docs/audits/2026-09-22-health-audit.md |
 | 2026-09-22 | Stripe whsec fail-closed + schema schools DDL split | security / persistence | integration | Active |
+| 2026-12-15 | Strict TypeScript and orphan CI gates | other | qa | Active |
 | 2026-12-15 | Retired host references removed; deploy target TBD | other | devops | Active |
 
 ## Entries
@@ -95,6 +96,35 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Green Test: `npm run test:stripe-webhook` 12/12; `npm run test:schema-sql` 9/9; `npm run lint` + `npm run test:pre-commit` EXIT 0 (2026-09-22).
 - Regression Guard: CI steps `test:stripe-webhook` + `test:schema-sql`; static CREATE TABLE count asserts.
 - Residual Risk: Live Stripe `constructEvent` still demo-HMAC; mockData secondary UI (P1-3) untouched; fresh full `schema.sql` apply not executed against a live Postgres in this run.
+- Recurrence Count: 1
+- Status: Active
+
+## [2026-12-15] Strict TypeScript and orphan CI gates
+
+- Category: other
+- Persona: qa
+- File(s): `tsconfig.json`, `.github/workflows/ci.yml`, `src/ciOrphanSuiteTest.ts`, `scripts/chromeSmoke.ts`, `scripts/runAllPreCommitChecks.ts`
+- Root Cause: Chrome smoke treated exit 124 and an empty `#root` as success, and it hit the Vite dev server. Pre-commit called the ASP suite without nested dependencies. The orphan gate only searched workflow text. A weaker RLS suite on this branch would add/add conflict with the RLS PR.
+- Patch: Smoke the production `npm start` bundle, require exit 0, hydrated footer text, and `/assets/` scripts, and reject `/src/main.tsx`. Pre-commit runs nested `npm ci` when vitest is absent. Orphan gate executes each suite and checks its result line. Drop `rlsPolicyTestSuite` from this branch.
+- Red Test: Blank page at port 3017 passed the previous smoke (`blank_old:0`).
+- Green Test: New smoke must fail that blank page and pass the production bundle. Orphan execution and pre-commit must exit 0.
+- Regression Guard: CI production smoke plus `test:ci-orphans`, which executes the suites.
+- Residual Risk: GitHub runner Chrome is UNVERIFIED until CI finishes. Smoke checks dumped HTML, not click paths. RLS allowlist gate stays on the RLS PR.
+- Recurrence Count: 1
+- Status: Active
+- Audit: 2026-12-15, Jonathan, fix-first strict/CI slice.
+
+## [2026-12-15] Orphan gate must not ban the RLS suite
+
+- Category: other
+- Persona: qa
+- File(s): `src/ciOrphanSuiteTest.ts`
+- Root Cause: The orphan gate failed when `src/rlsPolicyTestSuite.ts` or `test:rls-policy` existed. That blocks CI after the RLS PR and this PR both land.
+- Patch: Absence is allowed. If the suite file and script are both present, execute the suite and require its pass line. A file without the script, or the reverse, fails.
+- Red Test: The previous gate failed solely because the RLS suite existed.
+- Green Test: `npx tsx src/ciOrphanSuiteTest.ts` passes on this branch with the suite absent. A copied RLS suite must be executed rather than rejected for existing.
+- Regression Guard: `test:ci-orphans`.
+- Residual Risk: The RLS suite body is owned by the RLS PR. This branch does not add that file.
 - Recurrence Count: 1
 - Status: Active
 
