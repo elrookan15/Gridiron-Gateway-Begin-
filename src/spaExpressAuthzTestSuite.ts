@@ -673,6 +673,33 @@ async function main(): Promise<void> {
     { schoolId: "cfbd-1" },
   );
   check("a later revocation clears an earlier verified consent", staleVerified.hasParentalConsent === false && staleVerified.athleteAge === null);
+  const otherSchoolRevoke = messagingFactsFromServer(
+    [
+      {
+        athleteId: "athlete-1",
+        minorSafetyStatus: "VERIFIED",
+        athleteAge: 16,
+        schoolId: "cfbd-1",
+        consentScope: ["Messaging Consent"],
+        timestamp: "2026-12-01T00:00:00.000Z",
+      },
+      {
+        athleteId: "athlete-1",
+        minorSafetyStatus: "VERIFIED",
+        athleteAge: 16,
+        schoolId: "cfbd-9",
+        consentScope: ["Messaging Consent"],
+        revokedAt: "2026-12-02T00:00:00.000Z",
+        timestamp: "2026-12-02T00:00:00.000Z",
+      },
+    ],
+    "athlete-1",
+    { schoolId: "cfbd-1" },
+  );
+  check(
+    "a revoke at another school does not clear this school consent",
+    otherSchoolRevoke.hasParentalConsent === true && otherSchoolRevoke.athleteAge === 16,
+  );
 
   const expiredFacts = messagingFactsFromServer(
     [{
@@ -745,7 +772,7 @@ async function main(): Promise<void> {
   check("directory snapshot calls directorySnapshotForTenant", serverSource.includes("directorySnapshotForTenant("));
   check("consent persist is wired", serverSource.includes("persistParentConsentAttestation("));
   check("websocket connect does not fabricate telemetry", !serverSource.includes("currentSpeedMph: 22.8"));
-  check("json parser runs after the pre-auth rate limit", serverSource.indexOf("preAuthRateLimit(req, res, next)") < serverSource.indexOf('express.json({ limit: "2mb" })'));
+  check("json parser runs after the pre-auth rate limit", serverSource.indexOf("preAuthRateLimit(req, res, next)") < serverSource.indexOf("express.json({"));
   check("escrow release commits the audit with the release claim", serverSource.includes("releaseEscrowWithAudit(") && serverSource.includes("ESCROW_NOT_PERSISTED"));
   check("escrow release rejects a second in-flight claim", serverSource.includes("ESCROW_RELEASE_IN_FLIGHT"));
   check("websocket upgrades are capped before token verification finishes", serverSource.includes("PENDING_WS_UPGRADES"));

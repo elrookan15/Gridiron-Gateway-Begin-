@@ -23,6 +23,7 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 | 2026-12-15 | Express escrow, clearance, and tenant claims failed open | security | integration | Active |
 | 2026-12-15 | CSV rewrite, RAM escrow, and forgeable clearance attribution | security | integration | Active |
 | 2026-12-15 | Webhook claim, escrow audit, CSV artifact, and consent binding failed open | security | integration | Active |
+| 2026-12-15 | Webhook success recorded unapplied Stripe events and consent revoke crossed schools | security | integration | Active |
 
 ## Entries
 
@@ -265,3 +266,18 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Recurrence Count: 1
 - Status: Active
 - Audit: 2026-12-15, Jonathan, NACHO round-6. Do not merge. Do not apply live.
+
+## [2026-12-15] Webhook success recorded unapplied Stripe events and consent revoke crossed schools
+
+- Category: security
+- Persona: integration
+- File(s): `server.ts`, `src/serverSecurity.ts`, `src/lib/escrowPersist.ts`, `src/lib/directoryPersist.ts`, `src/lib/parentConsentPersist.ts`, `src/apiAuthorization.ts`, `src/components/CombineLaserApiModule.tsx`, `supabase/migrations/20261215030000_parent_consent_attestations.sql`, `src/stripeWebhookPostgresTestSuite.ts`
+- Root Cause: Stripe webhook verification HMAC'd re-serialized JSON. A funding or milestone event with no campaign could still be recorded, which made Stripe retries a no-op. Duplicate deliveries had no applying claim. Whole-row escrow writes could regress clearinghouse, disbursed, and amount. Consent revocation was not school-scoped, a zero-row revoke returned success, and `consent_${Date.now()}` could collide and un-revoke. Staff `coach_id` was not bound to the JWT user. Lock backfill returned early when any lock existed and treated an unreadable source as missing. The SPA laser row hard-labeled the reading verified. Consent persist fell back to an attestation school after a missing binding. The consent migration omitted `service_role` grants.
+- Patch: Verify Stripe `t=,v1=` over `timestamp.rawBody`. Claim the event as `applying` and mark `applied` only after a successful apply. Refuse amount or currency mismatch. Update milestone and funding under `row_version`, without rewriting clearinghouse, disbursed, or amount. Scope revoke and messaging facts to the caller school, return 409 on a zero-row revoke, and mint `consent_` UUIDs. Bind staff `coach_id` to `gatewayUserId` and require a bound recipient school. Backfill missing trusted locks and fail closed when the directory source is unreadable. Render the server badge. Remove the attestation-school fallback. Grant `service_role` on the consent, lock, event, audit, and escrow tables and on `rallysafe_release_with_audit`.
+- Red Test: Round-6 head `84301e3` recorded webhook success before a campaign apply, verified HMAC without the raw Stripe body, and used `consent_${Date.now()}`. Those checks were source observations on that head. The new Postgres suite was not run against the old code.
+- Green Test: `npx tsc --noEmit` exited 0. `npm run test:stripe-webhook`, `npm run test:spa-express-auth`, and `npm run test:pre-commit` passed. The Postgres suite covered `service_role` grants, amount-mismatch no-op, concurrent claim rejection, versioned funding that preserved clearinghouse, disbursed, and amount, stale version no-op, and no applied row for a missing no-campaign event id.
+- Regression Guard: `test:stripe-webhook`, including `src/stripeWebhookPostgresTestSuite.ts`, and `test:spa-express-auth`.
+- Residual Risk: The Postgres suite exercises SQL claim and versioned update, not the Express handler against PostgREST. Hosted Stripe retries, live consent revoke row counts, and live migration apply are UNVERIFIED. Merge does not apply. Do not merge.
+- Recurrence Count: 1
+- Status: Active
+- Audit: 2026-12-15, Jonathan, NACHO round-7. Do not merge. Do not apply live.

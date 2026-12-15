@@ -32,6 +32,12 @@ async function main(): Promise<void> {
   check("CSV import sends the user session token", read("src/components/SchoolsCsvImporter.tsx").includes("spaApiAuthHeaders"));
   check("laser SPA no longer posts the device webhook", !read("src/components/CombineLaserApiModule.tsx").includes("/api/v1/combines/webhooks/laser"));
   check("laser SPA posts the JWT reading route", read("src/components/CombineLaserApiModule.tsx").includes("/api/v1/combines/laser-readings"));
+  check(
+    "laser SPA renders the server badge",
+    read("src/components/CombineLaserApiModule.tsx").includes("data.badge") &&
+      !read("src/components/CombineLaserApiModule.tsx").includes("Laser Verified Hardware Ingress") &&
+      !read("src/components/CombineLaserApiModule.tsx").includes("⚡ Laser Verified —"),
+  );
   check("BioScan client does not send the shared API token", !read("src/components/BioScanTelemetryModule.tsx").includes("API_ACCESS_TOKEN"));
   check("BioScan client opens the socket with the user JWT", read("src/components/BioScanTelemetryModule.tsx").includes("access_token"));
   check("server BioScan upgrade verifies the user JWT", read("server.ts").includes("verifySupabaseAccessToken"));

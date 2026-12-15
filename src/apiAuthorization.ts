@@ -211,6 +211,7 @@ export interface ConsentFactRecord {
   consentScope?: readonly string[];
   revokedAt?: string | null;
   expiresAt?: string | null;
+  timestamp?: string;
 }
 
 export interface ConsentFactContext {
@@ -238,7 +239,19 @@ export function messagingFactsFromServer(
   context?: ConsentFactContext,
 ): { athleteAge: number | null; hasParentalConsent: boolean } {
   const athleteRows = records.filter((record) => record.athleteId === athleteId);
-  const latestRevoked = athleteRows.some((record) => Boolean(record.revokedAt));
+  const schoolRows = context
+    ? athleteRows.filter((record) => schoolClaimsMatch(context.schoolId, record.schoolId))
+    : athleteRows;
+  const ordered = schoolRows
+    .map((record, index) => ({ record, index }))
+    .sort((left, right) => {
+      const leftTime = left.record.timestamp ? Date.parse(left.record.timestamp) : Number.NaN;
+      const rightTime = right.record.timestamp ? Date.parse(right.record.timestamp) : Number.NaN;
+      if (Number.isFinite(leftTime) && Number.isFinite(rightTime) && leftTime !== rightTime) return leftTime - rightTime;
+      return left.index - right.index;
+    });
+  const latest = ordered.at(-1)?.record;
+  const latestRevoked = Boolean(latest?.revokedAt);
   const scoped = athleteRows.filter((record) => consentRecordActive(record, context));
   const ageRow = scoped.find((record) => Number.isInteger(record.athleteAge));
   return {

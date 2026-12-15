@@ -180,10 +180,26 @@ export function requireWebhookSecret(headerName: string, envVar: string) {
   };
 }
 
+const STRIPE_SIGNATURE_TOLERANCE_SEC = 300;
+
+function stripeRawBody(req: Request): Buffer | null {
+  const raw = (req as Request & { rawBody?: Buffer }).rawBody;
+  if (Buffer.isBuffer(raw)) return raw;
+  if (Buffer.isBuffer(req.body)) return req.body;
+  return null;
+}
+
+function parseStripeSignatureHeader(header: string): { timestamp: string; signatures: string[] } | null {
+  const parts = header.split(",").map((part) => part.trim());
+  const timestamp = parts.find((part) => part.startsWith("t="))?.slice(2) ?? "";
+  const signatures = parts.filter((part) => part.startsWith("v1=")).map((part) => part.slice(3)).filter(Boolean);
+  if (!/^[0-9]+$/.test(timestamp) || signatures.length === 0) return null;
+  return { timestamp, signatures };
+}
+
 /**
  * Stripe signature verification middleware for `/api/v1/rallysafe/webhooks/stripe`.
- * Production path should prefer stripe.webhooks.constructEvent with the raw body;
- * this demo HMAC still requires a resolved secret (fail-closed — no silent demo default).
+ * HMAC-SHA256 over `${timestamp}.${rawBody}` with the `t=,v1=` header scheme.
  */
 export function verifyStripeWebhook(req: Request, res: Response, next: NextFunction): void {
   const resolved = resolveStripeWebhookSecret();
@@ -204,14 +220,31 @@ export function verifyStripeWebhook(req: Request, res: Response, next: NextFunct
     return;
   }
 
-  // Lightweight HMAC over stable JSON body using the configured secret (demo stand-in).
-  const payload = typeof req.body === "string" ? req.body : JSON.stringify(req.body ?? {});
-  const expected = crypto.createHmac("sha256", resolved.secret).update(payload).digest("hex");
-  const provided = signature.includes("v1=")
-    ? signature.split("v1=")[1]?.split(",")[0]?.trim() || ""
-    : signature;
+  const rawBody = stripeRawBody(req);
+  const parsed = parseStripeSignatureHeader(signature);
+  if (!rawBody || !parsed) {
+    res.status(401).json({
+      error: "STRIPE_SIGNATURE_INVALID",
+      message: "Webhook signature verification failed.",
+    });
+    return;
+  }
 
-  if (!provided || !safeEqual(provided, expected)) {
+  const ageSec = Math.abs(Math.floor(Date.now() / 1000) - Number(parsed.timestamp));
+  if (!Number.isFinite(ageSec) || ageSec > STRIPE_SIGNATURE_TOLERANCE_SEC) {
+    res.status(401).json({
+      error: "STRIPE_SIGNATURE_INVALID",
+      message: "Webhook signature verification failed.",
+    });
+    return;
+  }
+
+  const expected = crypto
+    .createHmac("sha256", resolved.secret)
+    .update(`${parsed.timestamp}.${rawBody.toString("utf8")}`)
+    .digest("hex");
+  const matched = parsed.signatures.some((provided) => safeEqual(provided, expected));
+  if (!matched) {
     res.status(401).json({
       error: "STRIPE_SIGNATURE_INVALID",
       message: "Webhook signature verification failed.",

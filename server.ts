@@ -1,4 +1,5 @@
 import express from "express";
+import crypto from "crypto";
 import http from "http";
 import path from "path";
 import { WebSocketServer, WebSocket } from "ws";
@@ -95,9 +96,11 @@ import {
 import {
   listEscrowCampaigns,
   persistEscrowCampaign,
+  persistEscrowWebhookApply,
   releaseEscrowWithAudit,
-  stripeEventAlreadyApplied,
-  recordStripeEvent,
+  claimStripeEvent,
+  finishStripeEvent,
+  releaseStripeEventClaim,
   listEscrowAudit,
   type EscrowCampaignRecord,
 } from "./src/lib/escrowPersist";
@@ -184,10 +187,7 @@ async function athleteSchoolIdFor(athleteId: string): Promise<string | null> {
     ATHLETE_SCHOOL_DB.set(athleteId, persisted);
     return persisted;
   }
-  const attestations = await listParentConsentAttestations();
-  const fromConsent = attestations.find((record) => record.athleteId === athleteId)?.schoolId ?? null;
-  if (fromConsent) ATHLETE_SCHOOL_DB.set(athleteId, fromConsent);
-  return fromConsent;
+  return null;
 }
 
 async function rememberAthleteSchool(athleteId: string, schoolId: string): Promise<boolean> {
@@ -456,7 +456,12 @@ app.use("/api", (req, res, next) => {
   preAuthRateLimit(req, res, next);
 });
 
-app.use(express.json({ limit: "2mb" }));
+app.use(express.json({
+  limit: "2mb",
+  verify: (req, _res, buf) => {
+    (req as express.Request & { rawBody?: Buffer }).rawBody = Buffer.from(buf);
+  },
+}));
 
 app.use("/api", (req, res, next) => {
   if (req.path === "/health") return next();
@@ -755,6 +760,12 @@ app.post("/api/messages/send", mutateRateLimit, async (req, res) => {
 
   const caller = req as import("./src/serverSecurity").AuthenticatedApiRequest;
   const callerRole = parseGatewayStaffRole(caller.gatewayRole);
+  if (callerRole !== "ATHLETE_RECRUIT" && coach_id !== caller.gatewayUserId) {
+    return res.status(403).json({
+      error: "SENDER_MISMATCH",
+      message: "coach_id must match the authenticated coach.",
+    });
+  }
   const recipientSchool = await athleteSchoolIdFor(recruit_id);
   if (!recipientSchool || !schoolClaimsMatch(recipientSchool, caller.gatewaySchoolId ?? null)) {
     return res.status(403).json({
@@ -1176,7 +1187,7 @@ app.post("/api/v1/compliance/parent-consent", mutateRateLimit, async (req, res) 
       });
     }
     const record: ParentConsentDbRecord = {
-      id: `consent_${Date.now()}`,
+      id: `consent_${crypto.randomUUID()}`,
       athleteId: boundAthleteId,
       athleteName,
       parentName,
@@ -1261,8 +1272,14 @@ app.post("/api/v1/compliance/parent-consent/revoke", mutateRateLimit, async (req
       message: "Consent revocation was not persisted.",
     });
   }
+  if (postgres.upserted < 1) {
+    return res.status(409).json({
+      error: "CONSENT_NOT_REVOKED",
+      message: "Consent revocation matched no active attestation for this school.",
+    });
+  }
   for (const record of PARENT_CONSENT_DB) {
-    if (record.athleteId === boundAthleteId) record.revokedAt = revokedAt;
+    if (record.athleteId === boundAthleteId && record.schoolId === athleteSchool) record.revokedAt = revokedAt;
   }
   return res.status(200).json({ status: "CONSENT_REVOKED", athleteId: boundAthleteId, revokedAt });
 });
@@ -1802,15 +1819,15 @@ app.post("/api/v1/rallysafe/webhooks/stripe", verifyStripeWebhook, async (req, r
       ?? ESCROW_CAMPAIGNS_DB.find((c) => c.campaignId === campaignId || c.id === campaignId))
     : undefined;
 
-  const seen = await stripeEventAlreadyApplied(id);
-  if (!seen.ok) {
+  const claimed = await claimStripeEvent(id);
+  if (!claimed.ok) {
     return res.status(503).json({
       error: "WEBHOOK_EVENT_NOT_PERSISTED",
       message: "Stripe webhook event store was not readable.",
       event_id: id,
     });
   }
-  if (seen.replay) {
+  if (claimed.replay) {
     return res.status(200).json({
       verified,
       received: true,
@@ -1820,29 +1837,43 @@ app.post("/api/v1/rallysafe/webhooks/stripe", verifyStripeWebhook, async (req, r
       processed_at: new Date().toISOString(),
     });
   }
+  if (claimed.inflight) {
+    return res.status(409).json({
+      error: "WEBHOOK_IN_FLIGHT",
+      message: "A concurrent delivery of this Stripe event is already applying.",
+      event_id: id,
+    });
+  }
 
+  const fundingEvent = type === "payment_intent.succeeded" || type === "checkout.session.completed" || type === "transfer.created";
   let eventOutcome = "PROCESSED";
+  let applied = false;
+
+  const failApply = async (status: number, error: string, message: string) => {
+    await releaseStripeEventClaim(id);
+    return res.status(status).json({ error, message, event_id: id });
+  };
 
   switch (type) {
     case "payment_intent.succeeded":
       eventOutcome = "ESCROW_FUNDED_SUCCESS";
-      if (verified && campaign && webhookFundingAllowed(campaign.escrowStatus)) {
-        const funded = await persistEscrowCampaign({
-          ...(campaign as EscrowCampaignRecord),
-          stripeMilestoneVerified: true,
-          escrowStatus: "FUNDED",
-        });
+      if (!verified || !campaign) {
+        return failApply(503, "ESCROW_CAMPAIGN_MISSING", "Webhook funding found no campaign to apply.");
+      }
+      if (!stripeAmountMatchesCampaign(data?.object, campaign as EscrowCampaignRecord)) {
+        return failApply(409, "ESCROW_AMOUNT_MISMATCH", "Webhook amount or currency does not match the campaign.");
+      }
+      if (webhookFundingAllowed(campaign.escrowStatus)) {
+        const funded = await persistEscrowWebhookApply(campaign as EscrowCampaignRecord, "FUNDED");
         if (!funded.ok) {
-          return res.status(503).json({
-            error: "ESCROW_NOT_PERSISTED",
-            message: "Webhook funding was not persisted.",
-            event_id: id,
-          });
+          return failApply(503, "ESCROW_NOT_PERSISTED", "Webhook funding was not persisted.");
         }
         campaign.stripeMilestoneVerified = true;
         campaign.escrowStatus = "FUNDED";
-      } else if (verified && campaign && !webhookFundingAllowed(campaign.escrowStatus)) {
+        applied = true;
+      } else {
         eventOutcome = "ESCROW_STATE_GUARD";
+        applied = true;
       }
       console.log(
         `[Stripe Webhook] Escrow funded for PaymentIntent ${data?.object?.id || id} hmac=${verified}`
@@ -1852,16 +1883,22 @@ app.post("/api/v1/rallysafe/webhooks/stripe", verifyStripeWebhook, async (req, r
     case "checkout.session.completed":
     case "transfer.created":
       eventOutcome = verified ? "MILESTONE_HMAC_VERIFIED" : "MILESTONE_HMAC_MISSING";
-      if (verified && campaign && webhookFundingAllowed(campaign.escrowStatus)) {
-        campaign.stripeMilestoneVerified = true;
-        const marked = await persistEscrowCampaign(campaign as EscrowCampaignRecord);
+      if (!verified || !campaign) {
+        return failApply(503, "ESCROW_CAMPAIGN_MISSING", "Webhook milestone found no campaign to apply.");
+      }
+      if (!stripeAmountMatchesCampaign(data?.object, campaign as EscrowCampaignRecord)) {
+        return failApply(409, "ESCROW_AMOUNT_MISMATCH", "Webhook amount or currency does not match the campaign.");
+      }
+      if (webhookFundingAllowed(campaign.escrowStatus)) {
+        const marked = await persistEscrowWebhookApply(campaign as EscrowCampaignRecord, null);
         if (!marked.ok) {
-          return res.status(503).json({
-            error: "ESCROW_NOT_PERSISTED",
-            message: "Webhook milestone was not persisted.",
-            event_id: id,
-          });
+          return failApply(503, "ESCROW_NOT_PERSISTED", "Webhook milestone was not persisted.");
         }
+        campaign.stripeMilestoneVerified = true;
+        applied = true;
+      } else {
+        eventOutcome = "ESCROW_STATE_GUARD";
+        applied = true;
       }
       break;
 
@@ -1882,8 +1919,21 @@ app.post("/api/v1/rallysafe/webhooks/stripe", verifyStripeWebhook, async (req, r
       break;
   }
 
-  const recorded = await recordStripeEvent(id);
-  if (!recorded.ok && recorded.error !== "STRIPE_EVENT_REPLAY") {
+  if (!applied) {
+    await releaseStripeEventClaim(id);
+    return res.status(fundingEvent ? 503 : 200).json({
+      verified,
+      received: true,
+      event_id: id,
+      type,
+      outcome: eventOutcome,
+      processed_at: new Date().toISOString(),
+    });
+  }
+
+  const recorded = await finishStripeEvent(id);
+  if (!recorded.ok) {
+    await releaseStripeEventClaim(id);
     return res.status(503).json({
       error: "WEBHOOK_EVENT_NOT_PERSISTED",
       message: "Stripe webhook event was not recorded after a successful apply.",
@@ -1900,6 +1950,16 @@ app.post("/api/v1/rallysafe/webhooks/stripe", verifyStripeWebhook, async (req, r
     processed_at: new Date().toISOString(),
   });
 });
+
+function stripeAmountMatchesCampaign(
+  object: { amount?: unknown; amount_total?: unknown; currency?: unknown } | undefined,
+  campaign: EscrowCampaignRecord,
+): boolean {
+  const rawAmount = object?.amount ?? object?.amount_total;
+  const amount = typeof rawAmount === "number" ? rawAmount : Number.NaN;
+  const currency = typeof object?.currency === "string" ? object.currency.toLowerCase() : "";
+  return Number.isInteger(amount) && amount === campaign.amountUsdCents && currency === "usd";
+}
 
 app.get("/api/v1/rallysafe/escrow/audit-log", async (req, res) => {
   const caller = req as import("./src/serverSecurity").AuthenticatedApiRequest;

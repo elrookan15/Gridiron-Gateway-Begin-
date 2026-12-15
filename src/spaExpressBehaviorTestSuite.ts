@@ -108,7 +108,8 @@ async function main(): Promise<void> {
     data: { object: { metadata: { campaignId: "esc-cleared" } } },
   };
   const webhookBody = JSON.stringify(webhookPayload);
-  const webhookSignature = crypto.createHmac("sha256", STRIPE_DEMO_WEBHOOK_SECRET).update(webhookBody).digest("hex");
+  const webhookTimestamp = Math.floor(Date.now() / 1000).toString();
+  const webhookSignature = `t=${webhookTimestamp},v1=${crypto.createHmac("sha256", STRIPE_DEMO_WEBHOOK_SECRET).update(`${webhookTimestamp}.${webhookBody}`).digest("hex")}`;
   const webhook = await fetch(`${base}/api/v1/rallysafe/webhooks/stripe`, {
     method: "POST",
     headers: { "content-type": "application/json", "stripe-signature": webhookSignature },

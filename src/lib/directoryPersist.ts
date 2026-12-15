@@ -102,21 +102,35 @@ async function backfillTrustedDirectoryLocks(): Promise<DirectoryPersistResult> 
   if (!client) {
     return { ok: false, upserted: 0, error: "SUPABASE_SERVICE_ROLE_KEY unset — trusted locks were not backfilled." };
   }
-  const existing = await client.from("directory_trusted_locks").select("school_id").limit(1);
+  const existing = await client.from("directory_trusted_locks").select("school_id");
   if (existing.error) return { ok: false, upserted: 0, error: existing.error.message };
-  if ((existing.data ?? []).length > 0) return { ok: true, upserted: 0 };
+  const locked = new Set((existing.data ?? []).map((row) => String(row.school_id)));
 
   const locks: { school_id: string; data_source: string; updated_at: string }[] = [];
   const stamped = new Date().toISOString();
-  if (await relationExists("program_directory")) {
+  const programState = await relationState("program_directory");
+  if (programState === "unreadable") {
+    return { ok: false, upserted: 0, error: "program_directory was unreadable; trusted lock backfill refused." };
+  }
+  if (programState === "present") {
     const programs = await client.from("program_directory").select("id, data_source");
     if (programs.error) return { ok: false, upserted: 0, error: programs.error.message };
     for (const row of programs.data ?? []) {
       const source = String(row.data_source ?? "");
       if (source === "cfbd" || source === "cfbd_api" || source === "sidearm_scrape") {
-        locks.push({ school_id: String(row.id), data_source: source === "cfbd_api" ? "cfbd" : source, updated_at: stamped });
+        const schoolId = String(row.id);
+        if (!locked.has(schoolId)) {
+          locks.push({ school_id: schoolId, data_source: source === "cfbd_api" ? "cfbd" : source, updated_at: stamped });
+        }
       }
     }
+  }
+  const schoolsState = await relationState("schools");
+  if (schoolsState === "unreadable") {
+    return { ok: false, upserted: 0, error: "schools was unreadable; trusted lock backfill refused." };
+  }
+  if (programState === "missing" && schoolsState === "missing" && locked.size === 0) {
+    return { ok: false, upserted: 0, error: "trusted directory source was missing; lock backfill refused." };
   }
   if (locks.length === 0) return { ok: true, upserted: 0 };
   const { error } = await client.from("directory_trusted_locks").upsert(locks, { onConflict: "school_id" });
@@ -124,11 +138,14 @@ async function backfillTrustedDirectoryLocks(): Promise<DirectoryPersistResult> 
   return { ok: true, upserted: locks.length };
 }
 
-async function relationExists(table: string): Promise<boolean> {
+async function relationState(table: string): Promise<"present" | "missing" | "unreadable"> {
   const client = getServiceRoleClient();
-  if (!client) return false;
+  if (!client) return "unreadable";
   const { error } = await client.from(table).select("*").limit(1);
-  return !error;
+  if (!error) return "present";
+  const message = error.message ?? "";
+  if (/does not exist|schema cache|Could not find the table|PGRST205|42P01/i.test(message)) return "missing";
+  return "unreadable";
 }
 
 export async function persistTrustedDirectoryLocks(

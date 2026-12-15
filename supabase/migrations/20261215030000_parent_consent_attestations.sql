@@ -39,8 +39,11 @@ ALTER TABLE public.directory_trusted_locks ENABLE ROW LEVEL SECURITY;
 
 CREATE TABLE IF NOT EXISTS public.rallysafe_stripe_events (
   event_id TEXT PRIMARY KEY,
+  apply_status TEXT NOT NULL DEFAULT 'applied' CHECK (apply_status IN ('applying', 'applied')),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE public.rallysafe_stripe_events
+  ADD COLUMN IF NOT EXISTS apply_status TEXT NOT NULL DEFAULT 'applied';
 ALTER TABLE public.rallysafe_stripe_events ENABLE ROW LEVEL SECURITY;
 
 CREATE TABLE IF NOT EXISTS public.rallysafe_escrow_audit (
@@ -106,6 +109,28 @@ END;
 $$;
 
 REVOKE ALL ON FUNCTION public.rallysafe_release_with_audit(text, integer, integer, text, integer, text, text, text) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.rallysafe_release_with_audit(text, integer, integer, text, integer, text, text, text) TO service_role;
+
+DO $$
+BEGIN
+  IF to_regclass('public.rallysafe_escrow_campaigns') IS NOT NULL THEN
+    ALTER TABLE public.rallysafe_escrow_campaigns
+      ADD COLUMN IF NOT EXISTS row_version INTEGER NOT NULL DEFAULT 1;
+  END IF;
+END $$;
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.parent_consent_attestations TO service_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.athlete_school_bindings TO service_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.directory_trusted_locks TO service_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.rallysafe_stripe_events TO service_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.rallysafe_escrow_audit TO service_role;
+GRANT USAGE, SELECT ON SEQUENCE public.rallysafe_escrow_audit_id_seq TO service_role;
+DO $$
+BEGIN
+  IF to_regclass('public.rallysafe_escrow_campaigns') IS NOT NULL THEN
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.rallysafe_escrow_campaigns TO service_role;
+  END IF;
+END $$;
 
 DO $$
 BEGIN

@@ -64,6 +64,7 @@ export const CombineLaserApiModule: React.FC = () => {
         error?: string;
         message?: string;
         id?: string;
+        badge?: string;
         athleteName?: string;
         combineEventName?: string;
         laserFortyTime?: number;
@@ -87,7 +88,7 @@ export const CombineLaserApiModule: React.FC = () => {
         laser3ConeDrill: Number(data.laserThreeConeTime ?? 6.79),
         verticalJumpInches: Number(data.verticalJumpInches ?? 37),
         broadJumpInches: Number(data.broadJumpInches ?? 126),
-        verifiedBy: "⚡ Laser Verified Hardware Ingress",
+        verifiedBy: typeof data.badge === "string" && data.badge.trim() ? data.badge : "Badge not returned",
       };
       setEntries((prev) => [ingested, ...prev]);
     } catch (err) {
@@ -109,7 +110,7 @@ export const CombineLaserApiModule: React.FC = () => {
               Verified Combine Laser API Hub
             </h1>
             <p className="text-xs text-slate-300 mt-1 max-w-2xl">
-              Ingests laser-gate timings and attaches a ⚡ Laser Verified badge — replacing self-reported 40s, shuttles,
+              Ingests laser-gate timings and shows the server badge — replacing self-reported 40s, shuttles,
               and 3-cones.
             </p>
           </div>
@@ -135,7 +136,7 @@ export const CombineLaserApiModule: React.FC = () => {
             <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-800">
               <div className="min-w-0">
                 <span className="px-2.5 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 text-[10px] font-black uppercase tracking-wider inline-flex items-center gap-1">
-                  <ShieldCheck className="w-3 h-3 text-cyan-400" /> ⚡ Laser Verified — {entry.verifiedBy}
+                  <ShieldCheck className="w-3 h-3 text-cyan-400" /> {entry.verifiedBy}
                 </span>
                 <h3 className="font-extrabold text-white text-lg mt-1 truncate">
                   {ATHLETE_DISPLAY_NAMES[entry.athleteId] ?? entry.athleteId}
