@@ -102,13 +102,13 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 
 - Category: other
 - Persona: qa
-- File(s): `tsconfig.json`, `.github/workflows/ci.yml`, `src/ciOrphanSuiteTest.ts`, `src/rlsPolicyTestSuite.ts`, `scripts/chromeSmoke.ts`
-- Root Cause: `tsconfig.json` omitted `strict`. CI did not run `test:demo-mode`, `test:nil-valuation`, `test:ncaa-clearance`, or `test:ncaa-auditor-asp`.
-- Patch: Enable `strict` and fix the three resulting errors. Wire the orphan suites, a static RLS migration gate, and a system-Chrome homepage smoke. Nested auditor install is required because root `npm ci` does not install `packages/ncaa-recruiting-auditor`.
-- Red Test: `npx tsc --noEmit --strict` exit 2 with three errors. `npx tsx src/ciOrphanSuiteTest.ts` exit 1 with six FAIL lines. Missing athlete RLS migration exits 1.
-- Green Test: `npx tsc --noEmit` exit 0. Orphan suites and Chrome smoke pass locally. ASP 13/13 after nested `npm ci`.
-- Regression Guard: CI steps plus `test:ci-orphans`.
-- Residual Risk: Chrome smoke on GitHub-hosted runners is UNVERIFIED until CI finishes. Smoke checks dumped HTML, not click paths. RLS suite reads migration text and does not query Postgres. Column-grant split lives in the separate RLS PR.
+- File(s): `tsconfig.json`, `.github/workflows/ci.yml`, `src/ciOrphanSuiteTest.ts`, `scripts/chromeSmoke.ts`, `scripts/runAllPreCommitChecks.ts`
+- Root Cause: Chrome smoke treated exit 124 and an empty `#root` as success, and it hit the Vite dev server. Pre-commit called the ASP suite without nested dependencies. The orphan gate only searched workflow text. A weaker RLS suite on this branch would add/add conflict with the RLS PR.
+- Patch: Smoke the production `npm start` bundle, require exit 0, hydrated footer text, and `/assets/` scripts, and reject `/src/main.tsx`. Pre-commit runs nested `npm ci` when vitest is absent. Orphan gate executes each suite and checks its result line. Drop `rlsPolicyTestSuite` from this branch.
+- Red Test: Blank page at port 3017 passed the previous smoke (`blank_old:0`).
+- Green Test: New smoke must fail that blank page and pass the production bundle. Orphan execution and pre-commit must exit 0.
+- Regression Guard: CI production smoke plus `test:ci-orphans`, which executes the suites.
+- Residual Risk: GitHub runner Chrome is UNVERIFIED until CI finishes. Smoke checks dumped HTML, not click paths. RLS allowlist gate stays on the RLS PR.
 - Recurrence Count: 1
 - Status: Active
 - Audit: 2026-12-15, Jonathan, fix-first strict/CI slice.

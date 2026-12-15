@@ -26,7 +26,6 @@
     "test:ncaa-clearance": "tsx src/ncaaClearanceTestSuite.ts",
     "test:stripe-webhook": "tsx src/stripeWebhookSecretTestSuite.ts",
     "test:schema-sql": "tsx src/schemaSqlIntegrityTestSuite.ts",
-    "test:rls-policy": "tsx src/rlsPolicyTestSuite.ts",
     "test:ci-orphans": "tsx src/ciOrphanSuiteTest.ts",
     "test:chrome-smoke": "tsx scripts/chromeSmoke.ts",
     "test:pre-commit": "tsx scripts/runAllPreCommitChecks.ts",

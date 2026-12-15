@@ -1,12 +1,16 @@
 /**
- * Headless Chrome smoke against a running local server.
+ * Headless Chrome smoke against the production bundle.
  * Uses the system Chrome binary. Does not add Playwright.
+ * Chrome is stopped after the dumped DOM contains the hydrated app.
+ * A blank page that never hydrates is a failure.
  * Run: SMOKE_URL=http://127.0.0.1:3000 npm run test:chrome-smoke
  */
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 
 const url = process.env.SMOKE_URL ?? "http://127.0.0.1:3000/";
+const APP_CONTENT = "Gridiron Gateway Recruiting Network";
+const DEADLINE_MS = 20_000;
 const chromeCandidates = [
   process.env.CHROME_PATH,
   "/usr/local/bin/google-chrome",
@@ -21,11 +25,17 @@ if (!chrome) {
   process.exit(1);
 }
 
-const result = spawnSync(
-  "timeout",
+function rendered(html: string): boolean {
+  const blankRoot = /id="root">\s*<\/div>/.test(html);
+  const hasAppContent = html.includes(APP_CONTENT);
+  const hasBuiltAsset = /\/assets\/[^"' ]+\.js/.test(html);
+  const isDevBundle = html.includes("/src/main.tsx") || html.includes("/@vite/");
+  return !blankRoot && hasAppContent && hasBuiltAsset && !isDevBundle;
+}
+
+const child = spawn(
+  chrome,
   [
-    "25",
-    chrome,
     "--headless=new",
     "--disable-gpu",
     "--no-sandbox",
@@ -33,24 +43,47 @@ const result = spawnSync(
     "--dump-dom",
     url,
   ],
-  { encoding: "utf8", maxBuffer: 8_000_000 },
+  { stdio: ["ignore", "pipe", "pipe"] },
 );
 
-if (result.error) {
-  console.error(`[FAIL] chrome smoke spawn: ${result.error.message}`);
-  process.exit(1);
+let html = "";
+let stderr = "";
+let settled = false;
+
+function finish(ok: boolean, reason: string): void {
+  if (settled) return;
+  settled = true;
+  clearTimeout(deadline);
+  if (!child.killed) child.kill("SIGTERM");
+  if (!ok) {
+    console.error(`[FAIL] chrome smoke ${reason}`);
+    console.error(stderr.slice(0, 500));
+    process.exit(1);
+  }
+  console.log(`[PASS] chrome smoke rendered production app at ${url} (${html.length} bytes)`);
+  process.exit(0);
 }
 
-const html = result.stdout ?? "";
-const hasTitle = html.includes("<title>");
-const hasRoot = html.includes('id="root"') || html.includes("Gridiron");
-// Vite keeps a websocket open, so headless Chrome can outlive --dump-dom.
-// timeout exits 124 after the DOM has already been written.
-const dumped = result.status === 0 || result.status === 124;
-if (!dumped || !hasTitle || !hasRoot) {
-  console.error(`[FAIL] chrome smoke status=${result.status ?? "null"} title=${hasTitle} root=${hasRoot}`);
-  console.error((result.stderr ?? "").slice(0, 500));
-  process.exit(1);
-}
+child.stdout.setEncoding("utf8");
+child.stderr.setEncoding("utf8");
+child.stdout.on("data", (chunk: string) => {
+  html += chunk;
+  if (rendered(html)) finish(true, "rendered");
+});
+child.stderr.on("data", (chunk: string) => {
+  stderr += chunk;
+});
+child.on("error", (error) => {
+  finish(false, `spawn: ${error.message}`);
+});
+child.on("close", (code) => {
+  if (rendered(html)) {
+    finish(true, "rendered");
+    return;
+  }
+  finish(false, `exited ${code ?? "null"} before the production app rendered`);
+});
 
-console.log(`[PASS] chrome smoke rendered ${url} (${html.length} bytes)`);
+const deadline = setTimeout(() => {
+  finish(false, "deadline reached before the production app rendered");
+}, DEADLINE_MS);
