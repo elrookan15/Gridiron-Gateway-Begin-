@@ -14,6 +14,7 @@ import {
   ExternalLink
 } from 'lucide-react';
 import type { ExplodingTradeEscrow, TokenizedAssetAssetPointer } from '../types';
+import { FixtureHonestyBanner } from './FixtureHonestyBanner';
 
 const MOCK_ESCROW_PROPOSALS: ExplodingTradeEscrow[] = [
   {
@@ -182,7 +183,8 @@ export const RoundBlockTradeEscrowModule: React.FC = () => {
 
   return (
     <div className="max-w-7xl mx-auto space-y-6">
-      
+      <FixtureHonestyBanner surface="RoundBlock trade escrow" />
+
       {/* Top Banner Header */}
       <div className="relative rounded-2xl bg-gradient-to-r from-slate-950 via-slate-900 to-purple-950 p-6 md:p-8 border border-emerald-500/30 overflow-hidden shadow-2xl">
         <div className="absolute top-0 right-0 p-8 opacity-10 pointer-events-none">

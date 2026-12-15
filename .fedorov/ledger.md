@@ -171,3 +171,17 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Residual Risk: The password remains in git history. Rotation and deletion of hosted coach accounts are Jonathan-side and UNVERIFIED. History rewrite was not performed.
 - Recurrence Count: 1
 - Status: Active
+
+## [2026-12-15] Honesty gate stored the retired password and skipped dist
+
+- Category: security
+- Persona: frontend
+- File(s): `src/demoHonestyTestSuite.ts`, `src/components/AthleteProfileCard.tsx`, `AthleteProfileModal.tsx`, `MultiTenantRoleSelector.tsx`, `RoundBlockTradeEscrowModule.tsx`, `EndorsementSection.tsx`, `.github/workflows/ci.yml`
+- Root Cause: The honesty suite rebuilt the retired coach password from fragments and skipped itself. Files over 2MB were skipped, `dist` was not scanned, and print/modal/persona/escrow surfaces still used Verified copy. Endorsements marked themselves verified.
+- Patch: Detect the secret by SHA-256 window and by hashing concatenated string literals. Scan every tracked file and the built bundle. Label the print footer and the previously missed fixture surfaces. Client-created endorsements stay unverified.
+- Red Test: A stale `dist/assets/index-vLFhEMu_.js` failed the new gate with two digest window hits. The previous suite did not scan `dist`.
+- Green Test: After `npm run build`, `HONESTY_REQUIRE_DIST=1 npx tsx src/demoHonestyTestSuite.ts` and `npx tsc --noEmit` exited 0.
+- Regression Guard: CI reruns the honesty suite after the production build with `HONESTY_REQUIRE_DIST=1`.
+- Residual Risk: The password remains in git history. Rotation and hosted-account deletion stay Jonathan-side UNVERIFIED.
+- Recurrence Count: 1
+- Status: Active

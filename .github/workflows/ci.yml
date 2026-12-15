@@ -95,6 +95,9 @@ jobs:
       - name: Production Bundle Verification
         run: npm run build
 
+      - name: Demo Honesty Dist Secret Scan
+        run: HONESTY_REQUIRE_DIST=1 npm run test:demo-honesty
+
       - name: Headless Chrome Homepage Smoke
         run: |
           NODE_ENV=production PORT=3000 npm start > /tmp/gridiron-smoke.log 2>&1 &

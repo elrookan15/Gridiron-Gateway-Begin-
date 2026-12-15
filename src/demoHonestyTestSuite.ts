@@ -3,10 +3,55 @@
  * Reads source so unlabeled "live" copy and SPA test-coach secrets cannot return.
  * Run: npx tsx src/demoHonestyTestSuite.ts
  */
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+
+/** SHA-256 of the retired coach password. The plaintext is not stored here. */
+const RETIRED_SECRET_SHA256 = "25dfc862281142d4592d7d58554889a3380cccf4cf32df6fd2a21ba34a956e12";
+const RETIRED_SECRET_BYTES = 13;
+
+function sha256(bytes: Buffer): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function bufferContainsRetiredSecret(bytes: Buffer): boolean {
+  if (bytes.length < RETIRED_SECRET_BYTES) return false;
+  for (let index = 0; index <= bytes.length - RETIRED_SECRET_BYTES; index += 1) {
+    if (sha256(bytes.subarray(index, index + RETIRED_SECRET_BYTES)) === RETIRED_SECRET_SHA256) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function reconstructedSecret(source: string): boolean {
+  const literals = [...source.matchAll(/(['"`])((?:\\.|(?!\1).)*)\1/g)].map((match) => match[2] ?? "");
+  for (let start = 0; start < literals.length; start += 1) {
+    let joined = "";
+    for (let end = start; end < Math.min(literals.length, start + 6); end += 1) {
+      joined += literals[end];
+      if (joined.length === RETIRED_SECRET_BYTES && sha256(Buffer.from(joined, "utf8")) === RETIRED_SECRET_SHA256) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function walkFiles(dir: string, found: string[]): void {
+  if (!fs.existsSync(dir)) return;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const abs = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      walkFiles(abs, found);
+      continue;
+    }
+    if (entry.isFile()) found.push(abs);
+  }
+}
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -94,18 +139,35 @@ const tracked = execFileSync("git", ["ls-files", "-z"], { cwd: root, encoding: "
   .filter((file) => file.length > 0);
 check("source dump with coach passwords is not tracked", !tracked.includes("gridiron_latest_code.txt"));
 
-const leakedPassword = ["Gridiron", "2026!"].join("");
-const passwordHits = tracked.filter((file) => {
-  if (file === "src/demoHonestyTestSuite.ts") return false;
+const passwordHits: string[] = [];
+for (const file of tracked) {
   const abs = path.join(root, file);
-  if (!fs.existsSync(abs) || fs.statSync(abs).isDirectory()) return false;
-  if (fs.statSync(abs).size > 2_000_000) return false;
-  return fs.readFileSync(abs, "utf8").includes(leakedPassword);
-});
+  if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
+  const bytes = fs.readFileSync(abs);
+  if (bufferContainsRetiredSecret(bytes) || reconstructedSecret(bytes.toString("utf8"))) {
+    passwordHits.push(file);
+  }
+}
 check(
   "tracked files do not contain the retired coach password",
   passwordHits.length === 0,
   passwordHits.join(", "),
+);
+
+const distRoot = path.join(root, "dist");
+const distFiles: string[] = [];
+walkFiles(distRoot, distFiles);
+if (process.env.HONESTY_REQUIRE_DIST === "1") {
+  check("built dist is present for the secret scan", distFiles.length > 0);
+}
+const distHits = distFiles.filter((abs) => {
+  const bytes = fs.readFileSync(abs);
+  return bufferContainsRetiredSecret(bytes) || reconstructedSecret(bytes.toString("utf8"));
+});
+check(
+  "built dist does not contain the retired coach password",
+  distHits.length === 0,
+  distHits.map((abs) => path.relative(root, abs)).join(", "),
 );
 
 const mountedFixtureSurfaces = [
@@ -132,6 +194,9 @@ const mountedFixtureSurfaces = [
   "src/components/SourceControlPanel.tsx",
   "src/components/UnifiedRecruitingTimeline.tsx",
   "src/components/TopWeeklyHighlights.tsx",
+  "src/components/AthleteProfileModal.tsx",
+  "src/components/MultiTenantRoleSelector.tsx",
+  "src/components/RoundBlockTradeEscrowModule.tsx",
 ];
 
 for (const file of mountedFixtureSurfaces) {
@@ -151,12 +216,40 @@ check("hub offer badges render as fixture offers", hub.includes('"Fixture Writte
 
 const profileCard = read("src/components/AthleteProfileCard.tsx");
 check("profile print header is fixture-labeled", profileCard.includes("FIXTURE RECRUIT DOSSIER") && !profileCard.includes("OFFICIAL NCAA RECRUIT DOSSIER"));
+check("profile print footer is fixture-labeled", profileCard.includes("FIXTURE RECRUIT REPORT") && !profileCard.includes("VERIFIED RECRUIT REPORT"));
 check("profile film copy is fixture-labeled", !profileCard.includes("Official game film verified") && !profileCard.includes("Open Official Hudl Player"));
+
+const profileModal = read("src/components/AthleteProfileModal.tsx");
+check(
+  "athlete profile modal labels fixture media and offers",
+  profileModal.includes("FixtureHonestyBanner") &&
+    !profileModal.includes("Verified Media") &&
+    !profileModal.includes("Official") &&
+    !profileModal.includes("No verified offers"),
+);
+
+const roleSelector = read("src/components/MultiTenantRoleSelector.tsx");
+check(
+  "role selector does not badge fixture personas as verified",
+  roleSelector.includes("FixtureHonestyBanner") && !roleSelector.includes("Verified Recruiter Dossier"),
+);
+
+const roundBlock = read("src/components/RoundBlockTradeEscrowModule.tsx");
+check("RoundBlock fixture escrow is labeled", roundBlock.includes("FixtureHonestyBanner"));
 
 const social = read("src/components/SocialMediaShowcase.tsx");
 check("social hub does not badge posts as Verified Scout Visible", !social.includes("Verified Scout Visible"));
 const endorsements = read("src/components/EndorsementSection.tsx");
-check("endorsements are not labeled verified scout evaluations", !endorsements.includes("Verified Scout Evaluations") && !endorsements.includes("Official character") && !endorsements.includes("} Verified"));
+check(
+  "endorsements are not self-verified",
+  !endorsements.includes("Verified Scout Evaluations") &&
+    !endorsements.includes("Official character") &&
+    !endorsements.includes("} Verified") &&
+    !endorsements.includes("Verified Scout / Coach") &&
+    !endorsements.includes("Add Verified Coach Endorsement") &&
+    !endorsements.includes("Endorsement Verified & Saved") &&
+    !endorsements.includes("verified: true"),
+);
 check("profile milestones are not labeled Verified", !profileCard.includes("Milestones Verified") && !profileCard.includes("Verified game film"));
 const timeline = read("src/components/UnifiedRecruitingTimeline.tsx");
 check("activity feed is fixture-labeled", timeline.includes("Fixture events") && !timeline.includes("5 Verified Events"));

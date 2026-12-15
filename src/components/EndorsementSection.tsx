@@ -52,7 +52,7 @@ export const EndorsementSection: React.FC<EndorsementSectionProps> = ({
     const newEndorsement: CoachEndorsement = {
       id: `end-${Date.now()}`,
       coachName,
-      coachTitle: coachTitle || "Verified Scout / Coach",
+      coachTitle: coachTitle || "Fixture scout note",
       schoolName,
       division: "FBS",
       avatarUrl:
@@ -62,7 +62,7 @@ export const EndorsementSection: React.FC<EndorsementSectionProps> = ({
       text: testimonialText,
       date: "Just Now",
       scoreBonus: 20,
-      verified: true,
+      verified: false,
     };
 
     setEndorsements([newEndorsement, ...endorsements]);
@@ -221,7 +221,7 @@ export const EndorsementSection: React.FC<EndorsementSectionProps> = ({
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <div>
                 <h3 className="text-base font-extrabold text-white flex items-center gap-2">
-                  <Award className="w-5 h-5 text-amber-400" /> Add Verified Coach Endorsement
+                  <Award className="w-5 h-5 text-amber-400" /> Add fixture coach note
                 </h3>
                 <p className="text-xs text-slate-400">
                   Submit a scout evaluation or testimonial for {athleteName}.
@@ -238,7 +238,7 @@ export const EndorsementSection: React.FC<EndorsementSectionProps> = ({
             {formSuccess ? (
               <div className="p-6 bg-emerald-500/10 border border-emerald-500/40 rounded-2xl text-center space-y-2">
                 <CheckCircle2 className="w-10 h-10 text-emerald-400 mx-auto animate-bounce" />
-                <h4 className="font-extrabold text-white text-sm">Endorsement Verified & Saved!</h4>
+                <h4 className="font-extrabold text-white text-sm">Fixture note saved locally</h4>
                 <p className="text-xs text-slate-300">
                   +{20} Composite Points added to {athleteName}'s Top 250 Leaderboard score.
                 </p>

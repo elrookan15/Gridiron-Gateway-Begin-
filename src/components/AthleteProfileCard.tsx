@@ -971,7 +971,7 @@ export const AthleteProfileCard: React.FC<AthleteProfileCardProps> = ({
       {/* FOOTER AUDIT STAMP */}
       <div className="pt-4 border-t-2 border-slate-300 flex justify-between items-center text-[10px] text-slate-500 font-medium">
         <p>Generated via Gridiron Gateway Recruiting & NCAA Compliance System • {new Date().toLocaleDateString()}</p>
-        <p className="font-mono font-bold">VERIFIED RECRUIT REPORT</p>
+        <p className="font-mono font-bold">FIXTURE RECRUIT REPORT</p>
       </div>
     </div>
 
