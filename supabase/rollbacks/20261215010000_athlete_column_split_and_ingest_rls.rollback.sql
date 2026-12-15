@@ -1,20 +1,35 @@
 -- Executable rollback for 20261215010000_athlete_column_split_and_ingest_rls.sql.
 -- Do not run this from the pull request. An operator runs it only to reverse a completed apply.
--- This script does not drop relations and does not delete application rows.
+-- The snapshot check runs before any guard is dropped. The whole script is one transaction.
 -- It restores the privilege and policy snapshot captured before the first apply.
 -- It does not invent table SELECT. A missing snapshot raises and leaves grants unchanged.
--- Missing relations are skipped so the lean production shape and the composite shape both reverse.
+
+BEGIN;
+
+DO $$
+BEGIN
+  IF to_regclass('public.gridiron_rls_privilege_snapshot') IS NULL
+     OR to_regclass('public.gridiron_rls_policy_snapshot') IS NULL THEN
+    RAISE EXCEPTION 'gridiron RLS privilege snapshot is missing; rollback refused to invent grants';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM public.gridiron_rls_privilege_snapshot) THEN
+    RAISE EXCEPTION 'gridiron RLS privilege snapshot is missing; rollback refused to invent grants';
+  END IF;
+END $$;
 
 DO $$
 BEGIN
   IF to_regclass('public.athlete_profiles') IS NOT NULL THEN
     EXECUTE 'DROP TRIGGER IF EXISTS trg_guard_contact_authorized ON public.athlete_profiles';
     EXECUTE 'DROP TRIGGER IF EXISTS trg_guard_contact_authorized_insert ON public.athlete_profiles';
+    EXECUTE 'DROP TRIGGER IF EXISTS trg_athlete_owner_match ON public.athlete_profiles';
   END IF;
 END $$;
 
 DROP FUNCTION IF EXISTS public.fn_guard_contact_authorized();
 DROP FUNCTION IF EXISTS public.fn_guard_contact_authorized_insert();
+DROP FUNCTION IF EXISTS public.fn_athlete_owner_match();
+DROP FUNCTION IF EXISTS public.athlete_assert_self(text);
 DROP FUNCTION IF EXISTS public.athlete_private_academics();
 DROP FUNCTION IF EXISTS public.users_own_contact();
 DROP FUNCTION IF EXISTS public.users_own_authorization();
@@ -26,13 +41,8 @@ DECLARE
   col text;
   snap record;
   role_list text;
+  role_name text;
 BEGIN
-  IF to_regclass('public.gridiron_rls_privilege_snapshot') IS NULL
-     OR to_regclass('public.gridiron_rls_policy_snapshot') IS NULL
-     OR NOT EXISTS (SELECT 1 FROM public.gridiron_rls_privilege_snapshot) THEN
-    RAISE EXCEPTION 'gridiron RLS privilege snapshot is missing; rollback refused to invent grants';
-  END IF;
-
   FOREACH target IN ARRAY ARRAY['athlete_profiles', 'college_coaches', 'program_directory', 'coaching_staff', 'users']
   LOOP
     IF to_regclass('public.' || target) IS NULL THEN
@@ -64,11 +74,14 @@ BEGIN
     IF to_regclass('public.' || snap.table_name) IS NULL THEN
       CONTINUE;
     END IF;
+    IF snap.privilege_type !~ '^[A-Z]+$' THEN
+      RAISE EXCEPTION 'rollback refused a snapshot privilege that is not an identifier';
+    END IF;
     EXECUTE format(
       'GRANT %s ON TABLE public.%I TO %s',
       snap.privilege_type,
       snap.table_name,
-      CASE WHEN snap.grantee = 'PUBLIC' THEN 'PUBLIC' ELSE quote_ident(snap.grantee) END
+      CASE WHEN snap.grantee IN ('PUBLIC', 'public') THEN 'PUBLIC' ELSE quote_ident(snap.grantee) END
     );
   END LOOP;
 
@@ -88,12 +101,15 @@ BEGIN
     ) THEN
       CONTINUE;
     END IF;
+    IF snap.privilege_type !~ '^[A-Z]+$' THEN
+      RAISE EXCEPTION 'rollback refused a snapshot privilege that is not an identifier';
+    END IF;
     EXECUTE format(
       'GRANT %s (%I) ON TABLE public.%I TO %s',
       snap.privilege_type,
       snap.column_name,
       snap.table_name,
-      CASE WHEN snap.grantee = 'PUBLIC' THEN 'PUBLIC' ELSE quote_ident(snap.grantee) END
+      CASE WHEN snap.grantee IN ('PUBLIC', 'public') THEN 'PUBLIC' ELSE quote_ident(snap.grantee) END
     );
   END LOOP;
 
@@ -104,10 +120,19 @@ BEGIN
     IF to_regclass('public.' || snap.tablename) IS NULL THEN
       CONTINUE;
     END IF;
-    SELECT string_agg(quote_ident(role_name), ', ')
-      INTO role_list
-    FROM unnest(snap.roles) AS role_name;
-    IF role_list IS NULL THEN
+    IF coalesce(snap.qual, '') ~ '[;]|--|/\*|\$\$' OR coalesce(snap.with_check, '') ~ '[;]|--|/\*|\$\$' THEN
+      RAISE EXCEPTION 'rollback refused a snapshot policy expression that is not a restore-safe predicate';
+    END IF;
+    role_list := '';
+    FOREACH role_name IN ARRAY snap.roles
+    LOOP
+      IF role_name IN ('public', 'PUBLIC', '-') THEN
+        role_list := CASE WHEN role_list = '' THEN 'PUBLIC' ELSE role_list || ', PUBLIC' END;
+      ELSE
+        role_list := CASE WHEN role_list = '' THEN quote_ident(role_name) ELSE role_list || ', ' || quote_ident(role_name) END;
+      END IF;
+    END LOOP;
+    IF role_list = '' THEN
       role_list := 'PUBLIC';
     END IF;
     EXECUTE format(
@@ -121,4 +146,9 @@ BEGIN
       CASE WHEN snap.with_check IS NULL THEN '' ELSE ' WITH CHECK (' || snap.with_check || ')' END
     );
   END LOOP;
+
+  DROP TABLE IF EXISTS public.gridiron_rls_privilege_snapshot;
+  DROP TABLE IF EXISTS public.gridiron_rls_policy_snapshot;
 END $$;
+
+COMMIT;

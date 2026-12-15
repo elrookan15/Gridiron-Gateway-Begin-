@@ -32,6 +32,19 @@ BEGIN
   );
   REVOKE ALL ON TABLE public.gridiron_rls_privilege_snapshot FROM PUBLIC, anon, authenticated;
   REVOKE ALL ON TABLE public.gridiron_rls_policy_snapshot FROM PUBLIC, anon, authenticated;
+  ALTER TABLE public.gridiron_rls_privilege_snapshot ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE public.gridiron_rls_policy_snapshot ENABLE ROW LEVEL SECURITY;
+
+  IF EXISTS (SELECT 1 FROM public.gridiron_rls_privilege_snapshot)
+     AND to_regclass('public.athlete_profiles') IS NOT NULL
+     AND NOT EXISTS (
+       SELECT 1 FROM pg_policies
+       WHERE schemaname = 'public'
+         AND tablename = 'athlete_profiles'
+         AND policyname = 'athlete_profiles_self_update'
+     ) THEN
+    RAISE EXCEPTION 'stale RLS snapshot remains after an incomplete rollback; re-apply refused';
+  END IF;
 
   IF NOT EXISTS (SELECT 1 FROM public.gridiron_rls_privilege_snapshot) THEN
     INSERT INTO public.gridiron_rls_privilege_snapshot (grantee, table_name, privilege_type, column_name)
@@ -54,6 +67,24 @@ BEGIN
     FROM pg_policies
     WHERE schemaname = 'public'
       AND tablename IN ('athlete_profiles', 'college_coaches', 'program_directory', 'coaching_staff', 'users');
+
+    IF (SELECT count(*) FROM public.gridiron_rls_privilege_snapshot WHERE column_name = '')
+       <> (
+         SELECT count(*) FROM information_schema.table_privileges
+         WHERE table_schema = 'public'
+           AND table_name IN ('athlete_profiles', 'college_coaches', 'program_directory', 'coaching_staff', 'users')
+           AND grantee IN ('anon', 'authenticated', 'PUBLIC')
+       ) THEN
+      RAISE EXCEPTION 'privilege snapshot does not match live table grants';
+    END IF;
+    IF (SELECT count(*) FROM public.gridiron_rls_policy_snapshot)
+       <> (
+         SELECT count(*) FROM pg_policies
+         WHERE schemaname = 'public'
+           AND tablename IN ('athlete_profiles', 'college_coaches', 'program_directory', 'coaching_staff', 'users')
+       ) THEN
+      RAISE EXCEPTION 'policy snapshot does not match live policies';
+    END IF;
   END IF;
 END $$;
 
@@ -198,8 +229,7 @@ BEGIN
       AND table_name = 'athlete_profiles'
       AND column_name = 'contact_authorized'
   ) THEN
-    RAISE NOTICE 'contact_authorized absent on this schema; COPPA update guard deferred';
-    RETURN;
+    RAISE EXCEPTION 'contact_authorized absent on athlete_profiles; COPPA update guard cannot fail open';
   END IF;
 
   EXECUTE 'REVOKE UPDATE (contact_authorized) ON TABLE public.athlete_profiles FROM PUBLIC, anon, authenticated';
@@ -212,15 +242,12 @@ BEGIN
     AS $body$
     BEGIN
       IF NEW.contact_authorized IS DISTINCT FROM OLD.contact_authorized
-         AND current_setting('gridiron.consent_write', true) IS DISTINCT FROM 'on'
-         AND NOT (
-           pg_trigger_depth() = 1
-           AND current_user = (
-             SELECT pg_get_userbyid(relowner)
-             FROM pg_class
-             WHERE oid = 'public.athlete_profiles'::regclass
-           )
-         ) THEN
+         AND current_user IS DISTINCT FROM (
+           SELECT pg_get_userbyid(relowner)
+           FROM pg_class
+           WHERE oid = 'public.athlete_profiles'::regclass
+         )
+         AND current_user NOT IN ('postgres', 'service_role', 'supabase_admin') THEN
         RAISE EXCEPTION 'contact_authorized may change only through the parental consent trigger'
           USING ERRCODE = '42501';
       END IF;
@@ -566,8 +593,27 @@ BEGIN
       ON public.users
       FOR SELECT
       TO authenticated
-      USING (true)
+      USING (id = auth.uid())
   $pol$;
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'athlete_profiles' AND column_name = 'user_id'
+  ) THEN
+    EXECUTE 'DROP POLICY IF EXISTS users_select_authenticated ON public.users';
+    EXECUTE $pol$
+      CREATE POLICY users_select_authenticated
+        ON public.users
+        FOR SELECT
+        TO authenticated
+        USING (
+          id = auth.uid()
+          OR EXISTS (
+            SELECT 1 FROM public.athlete_profiles p
+            WHERE p.user_id = users.id
+          )
+        )
+    $pol$;
+  END IF;
 
   IF EXISTS (
     SELECT 1 FROM information_schema.columns
@@ -691,8 +737,7 @@ BEGIN
   ) THEN
     owner_predicate := 'athlete_id = auth.uid()::text';
   ELSE
-    RAISE NOTICE 'athlete_profiles has no owner key; self-update policy deferred';
-    RETURN;
+    RAISE EXCEPTION 'athlete_profiles has no owner key; self-update cannot fail open';
   END IF;
 
   EXECUTE 'DROP POLICY IF EXISTS athlete_profiles_self_update ON public.athlete_profiles';
@@ -874,6 +919,91 @@ BEGIN
   ) THEN
     RAISE EXCEPTION 'stray permissive policy remains after RLS hardening';
   END IF;
+END $$;
+
+DO $$
+DECLARE
+  pol record;
+  new_qual text;
+  new_check text;
+BEGIN
+  FOR pol IN
+    SELECT schemaname, tablename, policyname, qual, with_check, cmd, roles
+    FROM pg_policies
+    WHERE schemaname = 'public'
+      AND (
+        coalesce(qual, '') LIKE '%users.role%'
+        OR coalesce(with_check, '') LIKE '%users.role%'
+      )
+  LOOP
+    new_qual := pol.qual;
+    new_check := pol.with_check;
+    IF new_qual IS NOT NULL THEN
+      new_qual := replace(new_qual, 'FROM users', 'FROM public.users_own_authorization() caller');
+      new_qual := replace(new_qual, 'FROM public.users', 'FROM public.users_own_authorization() caller');
+      new_qual := replace(new_qual, 'users.id = auth.uid() AND users.role', 'caller.role');
+      new_qual := replace(new_qual, 'users.role', 'caller.role');
+    END IF;
+    IF new_check IS NOT NULL THEN
+      new_check := replace(new_check, 'FROM users', 'FROM public.users_own_authorization() caller');
+      new_check := replace(new_check, 'FROM public.users', 'FROM public.users_own_authorization() caller');
+      new_check := replace(new_check, 'users.id = auth.uid() AND users.role', 'caller.role');
+      new_check := replace(new_check, 'users.role', 'caller.role');
+    END IF;
+    EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', pol.policyname, pol.tablename);
+    EXECUTE format(
+      'CREATE POLICY %I ON public.%I FOR %s TO authenticated%s%s',
+      pol.policyname,
+      pol.tablename,
+      pol.cmd,
+      CASE WHEN new_qual IS NULL THEN '' ELSE ' USING (' || new_qual || ')' END,
+      CASE WHEN new_check IS NULL THEN '' ELSE ' WITH CHECK (' || new_check || ')' END
+    );
+  END LOOP;
+END $$;
+
+DO $$
+BEGIN
+  IF to_regclass('public.athlete_profiles') IS NULL THEN
+    RETURN;
+  END IF;
+  EXECUTE $fn$
+    CREATE OR REPLACE FUNCTION public.athlete_assert_self(target text)
+    RETURNS void
+    LANGUAGE plpgsql
+    SECURITY DEFINER
+    SET search_path = public, pg_temp
+    AS $body$
+    DECLARE
+      owned boolean := false;
+    BEGIN
+      IF auth.uid() IS NULL OR target IS NULL OR target = '' THEN
+        RAISE EXCEPTION 'athlete self check requires the athlete session' USING ERRCODE = '42501';
+      END IF;
+      IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'athlete_profiles' AND column_name = 'user_id'
+      ) THEN
+        SELECT EXISTS (
+          SELECT 1 FROM public.athlete_profiles WHERE user_id = auth.uid() AND user_id::text = target
+        ) INTO owned;
+      ELSIF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'athlete_profiles' AND column_name = 'athlete_id'
+      ) THEN
+        SELECT EXISTS (
+          SELECT 1 FROM public.athlete_profiles
+          WHERE athlete_id = target AND athlete_id = auth.uid()::text
+        ) INTO owned;
+      END IF;
+      IF NOT owned THEN
+        RAISE EXCEPTION 'athlete_id does not match the authenticated user' USING ERRCODE = '42501';
+      END IF;
+    END;
+    $body$
+  $fn$;
+  EXECUTE 'REVOKE ALL ON FUNCTION public.athlete_assert_self(text) FROM PUBLIC, anon';
+  EXECUTE 'GRANT EXECUTE ON FUNCTION public.athlete_assert_self(text) TO authenticated';
 END $$;
 
 -- Rollback notes (operator only, after a completed apply; do not apply this migration live from the PR):

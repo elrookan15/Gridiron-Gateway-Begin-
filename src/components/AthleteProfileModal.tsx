@@ -4,6 +4,7 @@ import {
   type AthleteFullProfile,
 } from "../services/schoolsApi";
 import { Loader2, X } from "lucide-react";
+import { getSupabaseClient, isSupabaseConfigured } from "../lib/supabaseClient";
 
 interface AthleteProfileModalProps {
   isOpen: boolean;
@@ -116,7 +117,24 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
     setError(null);
     setProfile(null);
 
-    void getAthleteProfileFull(athleteId)
+    void (async () => {
+      if (!isSupabaseConfigured()) {
+        if (!cancelled) {
+          setError("Sign in to open the scout dossier.");
+          setLoading(false);
+        }
+        return;
+      }
+      const session = await getSupabaseClient().auth.getSession();
+      if (!session.data.session) {
+        if (!cancelled) {
+          setError("Sign in to open the scout dossier.");
+          setLoading(false);
+        }
+        return;
+      }
+      if (cancelled) return;
+      void getAthleteProfileFull(athleteId)
       .then((data) => {
         if (cancelled) return;
         setProfile(data);
@@ -133,6 +151,7 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
       .finally(() => {
         if (!cancelled) setLoading(false);
       });
+    })();
 
     return () => {
       cancelled = true;

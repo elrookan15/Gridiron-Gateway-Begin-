@@ -122,17 +122,25 @@ check(
 );
 check(
   "direct contact_authorized updates are rejected outside the consent trigger",
-  sql.includes("fn_guard_contact_authorized") && sql.includes("gridiron.consent_write"),
+  sql.includes("fn_guard_contact_authorized") &&
+    sql.includes("current_user NOT IN ('postgres', 'service_role', 'supabase_admin')") &&
+    sql.includes("contact_authorized absent on athlete_profiles; COPPA update guard cannot fail open"),
 );
 check("rollback notes point at the executable rollback", sql.includes("Rollback notes") && sql.includes("20261215010000_athlete_column_split_and_ingest_rls.rollback.sql"));
 check(
   "executable rollback drops the new guards and restores directory reads",
-  rollback.includes("DROP TRIGGER IF EXISTS trg_guard_contact_authorized") &&
+  rollback.includes("BEGIN;") &&
+    rollback.trim().endsWith("COMMIT;") &&
+    rollback.indexOf("rollback refused to invent grants") >= 0 &&
+    rollback.indexOf("DROP TRIGGER IF EXISTS trg_guard_contact_authorized") >
+      rollback.indexOf("rollback refused to invent grants") &&
     rollback.includes("DROP FUNCTION IF EXISTS public.fn_guard_contact_authorized_insert") &&
+    rollback.includes("TO %s") &&
+    rollback.includes("role_name IN ('public', 'PUBLIC', '-')") &&
     rollback.includes("gridiron_rls_privilege_snapshot") &&
     rollback.includes("rollback refused to invent grants") &&
     !/GRANT SELECT ON TABLE public\.(athlete_profiles|college_coaches|users|program_directory|coaching_staff)/.test(rollback) &&
-    !/\bDROP\s+TABLE\b/i.test(rollback),
+    [...rollback.matchAll(/\bDROP\s+TABLE\b[^;]*/gi)].every((match) => match[0].includes("gridiron_rls_")),
 );
 const writableBlock = sql.split("writable text[] := ARRAY[")[1]?.split("];")[0] ?? "";
 check(
@@ -154,7 +162,8 @@ check(
 );
 check(
   "users name read stays available for the SPA join and role is not a column grant",
-  sql.includes("USING (true)") &&
+  sql.includes("users_select_authenticated") &&
+    sql.includes("p.user_id = users.id") &&
     sql.includes("users_own_authorization") &&
     !sql.includes("GRANT SELECT (role) ON TABLE public.users"),
 );
@@ -453,12 +462,53 @@ function executeShapes(): void {
     bootstrap(psql, port, "gg_rls_lean");
     const leanApplySchema = runPsql(psql, port, "gg_rls_lean", leanSchema);
     check("lean production schema applied", leanApplySchema.status === 0, leanApplySchema.output);
+    const leanContact = runPsql(
+      psql,
+      port,
+      "gg_rls_lean",
+      "ALTER TABLE public.athlete_profiles ADD COLUMN contact_authorized boolean NOT NULL DEFAULT false;",
+    );
+    check("lean rehearsal adds contact_authorized so the COPPA guard can install", leanContact.status === 0, leanContact.output);
     const leanSeed = runPsql(psql, port, "gg_rls_lean", LEAN_SEED);
     check("lean fixture seeded", leanSeed.status === 0, leanSeed.output);
+    const absentDb = runPsql(psql, port, "postgres", "CREATE DATABASE gg_rls_absent;");
+    check("absent-column database created", absentDb.status === 0, absentDb.output);
+    bootstrap(psql, port, "gg_rls_absent");
+    const absentSchema = runPsql(psql, port, "gg_rls_absent", leanSchema);
+    check("unmodified lean schema applied for the closed COPPA branch", absentSchema.status === 0, absentSchema.output);
+    const absentMigration = runPsql(psql, port, "gg_rls_absent", migration);
+    check(
+      "lean schema without contact_authorized aborts the COPPA guard",
+      absentMigration.status !== 0 && absentMigration.output.includes("contact_authorized absent"),
+      absentMigration.output.trim(),
+    );
     const leanMigration = runPsql(psql, port, "gg_rls_lean", migration);
     check("lean schema migration completes", leanMigration.status === 0, leanMigration.output);
     const leanAgain = runPsql(psql, port, "gg_rls_lean", migration);
     check("lean schema migration is idempotent", leanAgain.status === 0, leanAgain.output);
+    const droppedSelf = runPsql(
+      psql,
+      port,
+      "gg_rls_lean",
+      "DROP POLICY athlete_profiles_self_update ON public.athlete_profiles;",
+    );
+    check("lean self-update policy dropped to simulate a partial rollback", droppedSelf.status === 0, droppedSelf.output);
+    const staleApply = runPsql(psql, port, "gg_rls_lean", migration);
+    check(
+      "stale snapshot refuses re-apply after a partial rollback",
+      staleApply.status !== 0 && staleApply.output.includes("stale RLS snapshot"),
+      staleApply.output.trim(),
+    );
+    const restoredSelf = runPsql(psql, port, "gg_rls_lean", migration);
+    check("partial-rollback refusal leaves the rehearsal database unchanged", restoredSelf.status !== 0, restoredSelf.output.trim());
+    const recreateSelf = runPsql(
+      psql,
+      port,
+      "gg_rls_lean",
+      `CREATE POLICY athlete_profiles_self_update ON public.athlete_profiles FOR UPDATE TO authenticated
+         USING (athlete_id = auth.uid()::text) WITH CHECK (athlete_id = auth.uid()::text);`,
+    );
+    check("lean self-update policy restored for the remaining checks", recreateSelf.status === 0, recreateSelf.output);
     const leanSelf = runPsql(
       psql,
       port,
@@ -495,6 +545,34 @@ function executeShapes(): void {
     assertDenied(psql, port, "gg_rls_lean", "lean anon cannot select college_coaches.office_phone", "SELECT office_phone FROM public.college_coaches;");
     assertAllowed(psql, port, "gg_rls_lean", "lean anon can select college_coaches.full_name", "SELECT full_name FROM public.college_coaches;");
     assertAllowed(psql, port, "gg_rls_lean", "lean anon can select athlete scouting name", "SELECT first_name FROM public.athlete_profiles;");
+    const leanOwn = runPsql(
+      psql,
+      port,
+      "gg_rls_lean",
+      `SELECT set_config('request.jwt.claim.sub', '11111111-1111-1111-1111-111111111111', false);
+       SET ROLE authenticated;
+       SELECT public.athlete_assert_self('11111111-1111-1111-1111-111111111111');`,
+    );
+    check("lean athlete_assert_self accepts the matching auth uid", leanOwn.status === 0, leanOwn.output.trim());
+    const leanMismatch = runPsql(
+      psql,
+      port,
+      "gg_rls_lean",
+      `SELECT set_config('request.jwt.claim.sub', '11111111-1111-1111-1111-111111111111', false);
+       SET ROLE authenticated;
+       DO $$
+       BEGIN
+         PERFORM public.athlete_assert_self('ath-fixture');
+         RAISE EXCEPTION 'silent';
+       EXCEPTION WHEN insufficient_privilege THEN
+         RAISE NOTICE '42501';
+       END $$;`,
+    );
+    check(
+      "lean athlete_id that is not the auth uid raises instead of a silent no-op",
+      leanMismatch.status === 0 && leanMismatch.output.includes("42501"),
+      leanMismatch.output.trim(),
+    );
     const leanRollback = runPsql(psql, port, "gg_rls_lean", rollbackSql);
     check("lean schema rollback completes", leanRollback.status === 0, leanRollback.output);
     const leanTrigger = runPsql(
@@ -724,6 +802,89 @@ function executeShapes(): void {
       contactInsert.status !== 0 && contactInsert.output.includes("contact_authorized cannot be set on insert"),
       contactInsert.output.trim(),
     );
+    const staffUser = runPsql(
+      psql,
+      port,
+      "gg_rls_composite",
+      `INSERT INTO public.users (id, role, first_name, last_name, email)
+       VALUES ('44444444-4444-4444-4444-444444444444', 'COMPLIANCE_OFFICER', 'Staff', 'Officer', 'staff@example.invalid');`,
+    );
+    check("composite staff user seeded", staffUser.status === 0, staffUser.output);
+    const staffHidden = runPsql(
+      psql,
+      port,
+      "gg_rls_composite",
+      `SELECT set_config('request.jwt.claim.sub', '11111111-1111-1111-1111-111111111111', false);
+       SET ROLE authenticated;
+       SELECT count(*) FROM public.users WHERE id = '44444444-4444-4444-4444-444444444444';`,
+    );
+    check(
+      "composite authenticated athlete cannot enumerate a staff user id",
+      staffHidden.status === 0 && staffHidden.output.trim().split("\n").at(-1) === "0",
+      staffHidden.output.trim(),
+    );
+    const gucFlip = runPsql(
+      psql,
+      port,
+      "gg_rls_composite",
+      `SELECT set_config('request.jwt.claim.sub', '11111111-1111-1111-1111-111111111111', false);
+       SET ROLE authenticated;
+       SELECT set_config('gridiron.consent_write', 'on', true);
+       UPDATE public.athlete_profiles SET contact_authorized = TRUE WHERE user_id = '11111111-1111-1111-1111-111111111111';`,
+    );
+    check("client consent GUC cannot flip contact_authorized", gucFlip.status !== 0, gucFlip.output.trim());
+    const wrongRevoke = runPsql(
+      psql,
+      port,
+      "gg_rls_composite",
+      `SELECT set_config('request.jwt.claim.sub', '33333333-3333-3333-3333-333333333333', false);
+       SET ROLE authenticated;
+       DO $$
+       BEGIN
+         PERFORM public.fn_revoke_contact_authorization('11111111-1111-1111-1111-111111111111');
+         RAISE EXCEPTION 'silent';
+       EXCEPTION WHEN insufficient_privilege THEN
+         RAISE NOTICE '42501';
+       END $$;`,
+    );
+    check(
+      "revoke for another athlete raises 42501",
+      wrongRevoke.status === 0 && wrongRevoke.output.includes("42501"),
+      wrongRevoke.output.trim(),
+    );
+    const roleSeed = runPsql(
+      psql,
+      port,
+      "gg_rls_composite",
+      `DO $$ BEGIN CREATE ROLE service_role NOLOGIN BYPASSRLS; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+       GRANT USAGE ON SCHEMA public TO service_role;
+       GRANT SELECT, UPDATE ON TABLE public.users TO service_role;
+       SET ROLE service_role;
+       UPDATE public.users SET guardian_id = '44444444-4444-4444-4444-444444444444' WHERE id = '11111111-1111-1111-1111-111111111111';
+       RESET ROLE;
+       SELECT guardian_id FROM public.users WHERE id = '11111111-1111-1111-1111-111111111111';`,
+    );
+    check(
+      "service_role can seed guardian_id",
+      roleSeed.status === 0 && roleSeed.output.includes("44444444-4444-4444-4444-444444444444"),
+      roleSeed.output.trim(),
+    );
+    const publicPolicy = runPsql(
+      psql,
+      port,
+      "gg_rls_composite",
+      `CREATE POLICY fixture_to_public ON public.college_coaches FOR SELECT TO PUBLIC USING (true);`,
+    );
+    check("composite TO PUBLIC policy seeded before rollback", publicPolicy.status === 0, publicPolicy.output);
+    const snapshotPublic = runPsql(
+      psql,
+      port,
+      "gg_rls_composite",
+      `INSERT INTO public.gridiron_rls_policy_snapshot (tablename, policyname, permissive, roles, cmd, qual, with_check)
+       VALUES ('college_coaches', 'fixture_to_public', 'PERMISSIVE', ARRAY['public'], 'SELECT', 'true', NULL)
+       ON CONFLICT DO NOTHING;`,
+    );
+    check("composite snapshot records the TO PUBLIC policy", snapshotPublic.status === 0, snapshotPublic.output);
     const compositeRollback = runPsql(psql, port, "gg_rls_composite", rollbackSql);
     check("composite schema rollback completes", compositeRollback.status === 0, compositeRollback.output);
     const restoredStray = runPsql(
@@ -747,6 +908,48 @@ function executeShapes(): void {
       "SELECT has_table_privilege('anon', 'public.users', 'SELECT') AND has_table_privilege('anon', 'public.college_coaches', 'SELECT') AND has_column_privilege('anon', 'public.users', 'email', 'SELECT');",
     );
     check("composite rollback restores the prior SELECT grants", compositeGrant.output.trim() === "t", compositeGrant.output.trim());
+    const restoredPublic = runPsql(
+      psql,
+      port,
+      "gg_rls_composite",
+      "SELECT roles::text FROM pg_policies WHERE tablename = 'college_coaches' AND policyname = 'fixture_to_public';",
+    );
+    check(
+      "composite rollback restores a TO PUBLIC policy as PUBLIC",
+      restoredPublic.status === 0 && restoredPublic.output.includes("public") && !restoredPublic.output.includes("\"PUBLIC\""),
+      restoredPublic.output.trim(),
+    );
+    const missingDb = runPsql(psql, port, "postgres", "CREATE DATABASE gg_rls_missing;");
+    check("missing-snapshot database created", missingDb.status === 0, missingDb.output);
+    bootstrap(psql, port, "gg_rls_missing");
+    const missingSchema = runPsql(
+      psql,
+      port,
+      "gg_rls_missing",
+      `${leanSchema}\nALTER TABLE public.athlete_profiles ADD COLUMN contact_authorized boolean NOT NULL DEFAULT false;`,
+    );
+    check("missing-snapshot lean schema applied", missingSchema.status === 0, missingSchema.output);
+    const missingApply = runPsql(psql, port, "gg_rls_missing", migration);
+    check("missing-snapshot migration completes", missingApply.status === 0, missingApply.output);
+    const dropSnap = runPsql(
+      psql,
+      port,
+      "gg_rls_missing",
+      "DROP TABLE public.gridiron_rls_privilege_snapshot; DROP TABLE public.gridiron_rls_policy_snapshot;",
+    );
+    check("snapshot tables removed before refused rollback", dropSnap.status === 0, dropSnap.output);
+    const refused = runPsql(psql, port, "gg_rls_missing", rollbackSql);
+    const triggerKept = runPsql(
+      psql,
+      port,
+      "gg_rls_missing",
+      "SELECT count(*) FROM pg_trigger WHERE tgname = 'trg_guard_contact_authorized_insert';",
+    );
+    check(
+      "rollback refuses a missing snapshot before dropping contact guards",
+      refused.status !== 0 && triggerKept.output.trim() === "1",
+      `${refused.output.trim()} trigger=${triggerKept.output.trim()}`,
+    );
   } finally {
     spawnSync(pgCtl, ["-D", dataDir, "-m", "fast", "stop"], { encoding: "utf8", stdio: "ignore" });
     fs.rmSync(dataDir, { recursive: true, force: true });

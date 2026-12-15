@@ -19,6 +19,7 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 | 2026-12-15 | RLS migration aborted on the lean production shape before college_coaches protection | supabase-rls | security | Active |
 | 2026-12-15 | RLS gate pinned Postgres bins to 15-17 while CI installed 18 | supabase-rls | qa | Active |
 | 2026-12-15 | Consent depth bypass, surviving write grants, and unrestored rollback | supabase-rls | security | Active |
+| 2026-12-15 | Rollback dropped guards before the snapshot check | supabase-rls | security | Active |
 | 2026-12-15 | Athlete ranking self-edit, wiped users update, and invented rollback grants | supabase-rls | security | Active |
 
 ## Entries
@@ -236,4 +237,19 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Recurrence Count: 1
 - Status: Active
 - Audit: 2026-12-15, Jonathan, NACHO round-4. Do not merge. Do not apply live.
+
+## [2026-12-15] Rollback dropped guards before the snapshot check
+
+- Category: supabase-rls
+- Persona: security
+- File(s): `supabase/migrations/20261215010000_athlete_column_split_and_ingest_rls.sql`, `supabase/rollbacks/20261215010000_athlete_column_split_and_ingest_rls.rollback.sql`, `src/rlsPolicyTestSuite.ts`, `src/components/AthleteProfileModal.tsx`, `docs/live-supabase-ops.md`
+- Root Cause: Rollback dropped contact guards before it proved the snapshot existed. Policy restore quoted `PUBLIC`. Snapshot capture had no post-condition count. A stale snapshot could be reused after a partial rollback. Authenticated users name read was unscoped. The contact guard trusted a client-settable GUC. Revoking `users.role` left policy subqueries that selected that column. Lean `athlete_id` mismatch was a silent no-op. The anonymous profile modal fetched a dossier without a session.
+- Patch: Rollback begins a transaction, refuses a missing snapshot, then drops guards. Restore emits `PUBLIC` and rejects snapshot expressions that are not restore-safe predicates. Snapshot capture asserts privilege and policy counts. Re-apply refuses a stale snapshot. Users name read is self or an athlete-linked user. Contact changes require the table owner or a privileged role. Policy text that selected `users.role` is rewritten to `users_own_authorization`. `athlete_assert_self` raises 42501. The modal asks an anonymous visitor to sign in.
+- Red Test: At `09b82d0`, rollback dropped `trg_guard_contact_authorized` before the snapshot check, and `users_select_authenticated` used `USING (true)`.
+- Green Test: `npx tsc --noEmit` exited 0. `npm run test:rls-policy` passed on PostgreSQL 16, including authenticated lean and composite checks, TO PUBLIC restore, missing-snapshot refusal, stale re-apply refusal, revoke 42501, and rollback rehearsal.
+- Regression Guard: `test:rls-policy`.
+- Residual Risk: Live apply and live rollback are UNVERIFIED. `schema.production.sql` lacks `contact_authorized`, so an apply to that shape aborts. Merging does not apply. Do not merge until apply is authorized.
+- Recurrence Count: 1
+- Status: Active
+- Audit: 2026-12-15, Jonathan, NACHO round-5. Do not merge. Do not apply live.
 
