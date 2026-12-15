@@ -107,8 +107,8 @@ interface CoachRow {
   school_id: string;
   full_name: string;
   title: string;
-  email: string | null;
-  office_phone: string | null;
+  email?: string | null;
+  office_phone?: string | null;
   twitter_handle: string | null;
   source_url: string | null;
   last_verified_at: string;
@@ -130,8 +130,8 @@ function mapCoachRow(row: CoachRow): DirectoryCoachJoined {
     schoolId: row.school_id,
     fullName: row.full_name,
     title: row.title,
-    email: row.email,
-    officePhone: row.office_phone,
+    email: row.email ?? null,
+    officePhone: row.office_phone ?? null,
     twitterHandle: row.twitter_handle,
     sourceUrl: row.source_url,
     lastVerifiedAt: row.last_verified_at,
@@ -379,7 +379,7 @@ export async function fetchCoaches(
   let query = supabase
     .from("college_coaches")
     .select(
-      "coach_id, school_id, full_name, title, email, office_phone, twitter_handle, source_url, last_verified_at, schools!inner(institution_name, conference, tier, city, state)",
+      "coach_id, school_id, full_name, title, twitter_handle, source_url, last_verified_at, schools!inner(institution_name, conference, tier, city, state)",
     )
     .order("full_name", { ascending: true });
 

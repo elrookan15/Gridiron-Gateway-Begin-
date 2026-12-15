@@ -150,11 +150,11 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Persona: security
 - File(s): `supabase/migrations/20261215010000_athlete_column_split_and_ingest_rls.sql`, `src/rlsPolicyTestSuite.ts`
 - Root Cause: `athlete_profiles_public_read` uses `USING (true)`, so table-wide SELECT would expose GPA/SAT/NCAA id if those columns exist. `program_directory` / `coaching_staff` had no enable-RLS migration in repo.
-- Patch: Revoke table SELECT, grant only present scouting columns, keep public row policy, owner academics via `athlete_private_academics()` SECURITY DEFINER when academic columns exist. Enable RLS on ingest tables when present; withhold `email`/`phone` from anon column grants.
-- Red Test: Migration absent → `[FAIL] RLS hardening migration is missing`, exit 1.
-- Green Test: `npx tsx src/rlsPolicyTestSuite.ts` → 12 PASS, exit 0. SQL not executed: `psql` and Supabase CLI missing.
-- Regression Guard: CI `test:rls-policy` and pre-commit step 16.
-- Residual Risk: Live apply UNVERIFIED. `college_coaches.email` remains on the public directory grant. Column grants do not change UPDATE privileges.
+- Patch: Revoke table and per-column SELECT from PUBLIC, anon, and authenticated before re-granting parsed allowlists. `college_coaches` public grant excludes `email` and `office_phone`; SPA directory select stops requesting those columns. `fn_guard_contact_authorized` rejects a direct `contact_authorized` change unless `pg_trigger_depth() >= 2`, so the parental-consent trigger can still authorize. Rollback notes are in the migration.
+- Red Test: Inserting `sat_score` into `scouting_columns` left the previous suite at exit 0. The revised suite fails that mutation. Unpatched migration fails the revised suite.
+- Green Test: `npx tsx src/rlsPolicyTestSuite.ts` passes after the allowlist, PUBLIC revoke, college_coaches split, COPPA guard, rollback notes, and SPA select change. SQL not executed against live Postgres.
+- Regression Guard: CI `test:rls-policy` parses each allowlist ARRAY and fails if a private column is added.
+- Residual Risk: Live apply UNVERIFIED and must stay merge-only. Consent trigger depth is inferred from PostgreSQL trigger nesting, not executed here. Owner SUPERUSER can drop the guard trigger.
 - Recurrence Count: 1
 - Status: Active
 - Audit: 2026-12-15, Jonathan approved fix-first slice, RLS hardening migration not applied to live.
