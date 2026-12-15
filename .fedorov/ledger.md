@@ -17,6 +17,7 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 | 2026-12-15 | Retired host references removed; deploy target TBD | other | devops | Active |
 | 2026-12-15 | athlete_profiles public read exposed academics; ingest tables lacked RLS gate | supabase-rls | security | Active |
 | 2026-12-15 | RLS migration aborted on the lean production shape before college_coaches protection | supabase-rls | security | Active |
+| 2026-12-15 | RLS gate pinned Postgres bins to 15-17 while CI installed 18 | supabase-rls | qa | Active |
 
 ## Entries
 
@@ -188,4 +189,19 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Recurrence Count: 1
 - Status: Active
 - Audit: 2026-12-15, Jonathan approved round-3 fixes. Do not merge and do not apply live.
+
+## [2026-12-15] RLS gate pinned Postgres bins to 15-17 while CI installed 18
+
+- Category: supabase-rls
+- Persona: qa
+- File(s): `src/rlsPolicyTestSuite.ts`, `src/ciOrphanSuiteTest.ts`, `.github/workflows/ci.yml`
+- Root Cause: `postgresBin` searched only `/usr/lib/postgresql/{15,16,17}/bin`. GitHub `ubuntu-latest` installed PostgreSQL 18, so `initdb` and `pg_ctl` were missed. Client `psql` on PATH still resolved, and the suite failed before executing SQL. The orphan gate printed only the last 800 characters, which started mid-sentence on a passing check name.
+- Patch: Discover every numeric `/usr/lib/postgresql/<major>/bin`, prefer the newest major, and require `pg_isready`. CI lists and executes each installed `initdb`. The orphan gate prints `[FAIL]` lines from the RLS suite.
+- Red Test: Commit `5049ff9` CI job `Pre-Commit & Statutory Compliance Gate` failed. Suite output: `[FAIL] throwaway Postgres binaries are present —   /usr/bin/psql`.
+- Green Test: Local `npm run test:rls-policy` on PostgreSQL 16 after the discovery change. GitHub CI on the follow-up commit is the PostgreSQL 18 proof.
+- Regression Guard: The suite requires `initdb`, `pg_ctl`, `psql`, and `pg_isready` from the newest installed server bindir. CI requires those binaries to be executable under each installed server bindir and prints `initdb --version`.
+- Residual Risk: A runner with no versioned server bindir still depends on PATH. Migration is not applied live.
+- Recurrence Count: 1
+- Status: Active
+- Audit: 2026-12-15, CI failure on PR #76. Do not merge and do not apply the migration live.
 

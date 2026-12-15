@@ -102,7 +102,10 @@ if (rlsSuitePresent !== rlsScriptPresent) {
   const rlsOutput = `${rlsRun.stdout ?? ""}${rlsRun.stderr ?? ""}`;
   if (rlsRun.status !== 0 || !rlsOutput.includes("rls policy suite passed")) {
     fail("landed RLS policy suite must exit 0 and print its result");
-    console.error(rlsOutput.slice(-800));
+    const failLines = rlsOutput
+      .split("\n")
+      .filter((line) => line.includes("[FAIL]") || line.includes("rls policy suite"));
+    console.error(failLines.length > 0 ? failLines.join("\n") : rlsOutput.slice(-800));
   } else {
     console.log("[PASS] landed RLS policy suite exited 0");
   }

@@ -185,14 +185,18 @@ check(
   coachSelectList,
 );
 
-const BIN_CANDIDATES = [
-  "/usr/lib/postgresql/16/bin",
-  "/usr/lib/postgresql/15/bin",
-  "/usr/lib/postgresql/17/bin",
-];
+function installedPostgresBinDirs(): string[] {
+  const rootDir = "/usr/lib/postgresql";
+  if (!fs.existsSync(rootDir)) return [];
+  return fs
+    .readdirSync(rootDir)
+    .filter((entry) => /^\d+$/.test(entry))
+    .sort((left, right) => Number(right) - Number(left))
+    .map((version) => path.join(rootDir, version, "bin"));
+}
 
 function postgresBin(name: string): string {
-  for (const dir of BIN_CANDIDATES) {
+  for (const dir of installedPostgresBinDirs()) {
     const candidate = path.join(dir, name);
     if (fs.existsSync(candidate)) return candidate;
   }
@@ -333,8 +337,14 @@ function executeShapes(): void {
   const initdb = postgresBin("initdb");
   const pgCtl = postgresBin("pg_ctl");
   const psql = postgresBin("psql");
-  check("throwaway Postgres binaries are present", initdb.length > 0 && pgCtl.length > 0 && psql.length > 0, `${initdb} ${pgCtl} ${psql}`);
-  if (initdb.length === 0 || pgCtl.length === 0 || psql.length === 0) return;
+  const pgIsReady = postgresBin("pg_isready");
+  check(
+    "throwaway Postgres binaries are present",
+    initdb.length > 0 && pgCtl.length > 0 && psql.length > 0 && pgIsReady.length > 0,
+    `${initdb} ${pgCtl} ${psql} ${pgIsReady}`,
+  );
+  if (initdb.length === 0 || pgCtl.length === 0 || psql.length === 0 || pgIsReady.length === 0) return;
+  console.log(`throwaway Postgres binaries: ${initdb} ${pgCtl} ${psql} ${pgIsReady}`);
 
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "gg-rls-pg-"));
   const port = "55433";
@@ -351,7 +361,7 @@ function executeShapes(): void {
       ["-D", dataDir, "-l", logFile, "-o", `-p ${port} -k /tmp -c listen_addresses=127.0.0.1`, "-w", "start"],
       { encoding: "utf8", stdio: "ignore" },
     );
-    const ready = spawnSync(postgresBin("pg_isready"), ["-h", "127.0.0.1", "-p", port], { encoding: "utf8" });
+    const ready = spawnSync(pgIsReady, ["-h", "127.0.0.1", "-p", port], { encoding: "utf8" });
     const startLog = fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8") : "";
     check("throwaway cluster started", started.status === 0 && ready.status === 0, startLog);
 

@@ -86,8 +86,17 @@ jobs:
       - name: Throwaway Postgres for RLS SQL Gate
         run: |
           sudo apt-get update
-          sudo apt-get install -y postgresql postgresql-contrib
-          test -x /usr/lib/postgresql/*/bin/initdb
+          sudo apt-get install -y postgresql postgresql-contrib postgresql-client
+          found=0
+          for bindir in /usr/lib/postgresql/*/bin; do
+            test -x "$bindir/initdb"
+            test -x "$bindir/pg_ctl"
+            test -x "$bindir/psql"
+            test -x "$bindir/pg_isready"
+            "$bindir/initdb" --version
+            found=1
+          done
+          test "$found" -eq 1
 
       - name: CI Orphan Suite Execution Gate
         run: npm run test:ci-orphans
