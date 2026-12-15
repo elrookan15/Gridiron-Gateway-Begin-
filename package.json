@@ -52,7 +52,7 @@
     "chrome-devtools-mcp": "^1.9.0",
     "clsx": "^2.1.1",
     "dotenv": "^17.2.3",
-    "express": "^4.22.2",
+    "express": "^4.22.3",
     "lucide-react": "^0.546.0",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
@@ -73,6 +73,6 @@
     "typescript": "~5.8.2"
   },
   "overrides": {
-    "qs": "^6.16.0"
+    "qs": "^6.17.2"
   }
 }
