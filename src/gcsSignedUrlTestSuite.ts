@@ -29,7 +29,7 @@ export function runGcsSignedUrlTestSuite() {
   });
   assert(res1.isAllowed === true && Boolean(res1.signedUrl), "Adult athlete (20yo) granted V4 signed upload URL");
   assert(res1.coppaStatus === "NOT_APPLICABLE", "COPPA status set to NOT_APPLICABLE for adult athlete");
-  assert(res1.signedUrl?.includes("storage.googleapis.com"), "Signed URL points to storage.googleapis.com");
+  assert(res1.signedUrl?.includes("storage.googleapis.com") === true, "Signed URL points to storage.googleapis.com");
 
   // Test 2: Unverified Minor Recruit Direct Upload Blocked (Fail-Closed COPPA)
   const res2 = generateGcsV4SignedUrl({

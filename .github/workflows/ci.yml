@@ -69,5 +69,38 @@ jobs:
       - name: schema.sql Schools DDL Integrity Gate
         run: npm run test:schema-sql
 
+      - name: Demo Mode Honesty Gate
+        run: npm run test:demo-mode
+
+      - name: NIL Valuation Integer Math Gate
+        run: npm run test:nil-valuation
+
+      - name: NCAA Messaging Clearance Gate
+        run: npm run test:ncaa-clearance
+
+      - name: NCAA Recruiting Auditor ASP Gate
+        run: |
+          npm ci --prefix packages/ncaa-recruiting-auditor
+          npm run test:ncaa-auditor-asp
+
+      - name: RLS Policy Static Gate
+        run: npm run test:rls-policy
+
+      - name: CI Orphan Suite Wiring Gate
+        run: npm run test:ci-orphans
+
       - name: Production Bundle Verification
         run: npm run build
+
+      - name: Headless Chrome Homepage Smoke
+        run: |
+          VITE_DEMO_MODE=true npm run dev > /tmp/gridiron-smoke.log 2>&1 &
+          echo $! > /tmp/gridiron-smoke.pid
+          for i in $(seq 1 40); do
+            if curl -sf -o /dev/null http://127.0.0.1:3000/; then
+              break
+            fi
+            sleep 1
+          done
+          SMOKE_URL=http://127.0.0.1:3000/ npm run test:chrome-smoke
+          kill "$(cat /tmp/gridiron-smoke.pid)" || true

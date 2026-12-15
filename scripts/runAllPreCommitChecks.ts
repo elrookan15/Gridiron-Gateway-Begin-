@@ -65,6 +65,15 @@ try {
   execSync("npx tsx src/schemaSqlIntegrityTestSuite.ts", { stdio: "inherit" });
   console.log("");
 
+  console.log("1️⃣6️⃣ Executing demo mode, NIL valuation, NCAA clearance, and ASP gates...");
+  execSync("npm run test:demo-mode", { stdio: "inherit" });
+  execSync("npm run test:nil-valuation", { stdio: "inherit" });
+  execSync("npm run test:ncaa-clearance", { stdio: "inherit" });
+  execSync("npm run test:ncaa-auditor-asp", { stdio: "inherit" });
+  execSync("npm run test:rls-policy", { stdio: "inherit" });
+  execSync("npm run test:ci-orphans", { stdio: "inherit" });
+  console.log("");
+
   console.log("⚡ ==================================================");
   console.log("🟢 ALL PRE-COMMIT STATUTORY, DIRECTORY, TELEMETRY, FEDEROV & TYPE CHECKS PASSED");
   console.log("⚡ ==================================================");

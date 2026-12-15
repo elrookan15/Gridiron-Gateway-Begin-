@@ -13,6 +13,7 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 | 2026-09-22 | ASP fail-closed CodeRabbit majors (HALT/tz/slice) | compliance | integration | Active |
 | 2026-09-22 | Health audit baseline (CI Cursor/** + orphan suites) | other | qa | Active — see docs/audits/2026-09-22-health-audit.md |
 | 2026-09-22 | Stripe whsec fail-closed + schema schools DDL split | security / persistence | integration | Active |
+| 2026-12-15 | Strict TypeScript and orphan CI gates | other | qa | Active |
 
 ## Entries
 
@@ -96,3 +97,18 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Residual Risk: Live Stripe `constructEvent` still demo-HMAC; mockData secondary UI (P1-3) untouched; fresh full `schema.sql` apply not executed against a live Postgres in this run.
 - Recurrence Count: 1
 - Status: Active
+
+## [2026-12-15] Strict TypeScript and orphan CI gates
+
+- Category: other
+- Persona: qa
+- File(s): `tsconfig.json`, `.github/workflows/ci.yml`, `src/ciOrphanSuiteTest.ts`, `src/rlsPolicyTestSuite.ts`, `scripts/chromeSmoke.ts`
+- Root Cause: `tsconfig.json` omitted `strict`. CI did not run `test:demo-mode`, `test:nil-valuation`, `test:ncaa-clearance`, or `test:ncaa-auditor-asp`.
+- Patch: Enable `strict` and fix the three resulting errors. Wire the orphan suites, a static RLS migration gate, and a system-Chrome homepage smoke. Nested auditor install is required because root `npm ci` does not install `packages/ncaa-recruiting-auditor`.
+- Red Test: `npx tsc --noEmit --strict` exit 2 with three errors. `npx tsx src/ciOrphanSuiteTest.ts` exit 1 with six FAIL lines. Missing athlete RLS migration exits 1.
+- Green Test: `npx tsc --noEmit` exit 0. Orphan suites and Chrome smoke pass locally. ASP 13/13 after nested `npm ci`.
+- Regression Guard: CI steps plus `test:ci-orphans`.
+- Residual Risk: Chrome smoke on GitHub-hosted runners is UNVERIFIED until CI finishes. Smoke checks dumped HTML, not click paths. RLS suite reads migration text and does not query Postgres. Column-grant split lives in the separate RLS PR.
+- Recurrence Count: 1
+- Status: Active
+- Audit: 2026-12-15, Jonathan, fix-first strict/CI slice.
