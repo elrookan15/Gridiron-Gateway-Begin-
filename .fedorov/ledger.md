@@ -21,6 +21,7 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 | 2026-12-15 | Consent depth bypass, surviving write grants, and unrestored rollback | supabase-rls | security | Active |
 | 2026-12-15 | Rollback dropped guards before the snapshot check | supabase-rls | security | Active |
 | 2026-12-15 | Athlete ranking self-edit, wiped users update, and invented rollback grants | supabase-rls | security | Active |
+| 2026-12-15 | users.role rewrite missed deparsed policies and rollback was not an inverse | supabase-rls | security | Active |
 
 ## Entries
 
@@ -252,4 +253,18 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Recurrence Count: 1
 - Status: Active
 - Audit: 2026-12-15, Jonathan, NACHO round-5. Do not merge. Do not apply live.
+
+## [2026-12-15] users.role rewrite missed deparsed policies and rollback was not an inverse
+- Category: supabase-rls
+- Persona: security
+- File(s): `supabase/migrations/20261215010000_athlete_column_split_and_ingest_rls.sql`, `supabase/rollbacks/20261215010000_athlete_column_split_and_ingest_rls.rollback.sql`, `src/rlsPolicyTestSuite.ts`
+- Root Cause: The rewrite replaced a canonical `users.role` string that deparse does not emit, dropped RESTRICTIVE on recreate, and the fixture never exercised the loop. Rollback dropped `users_own_authorization` while rewritten policies still depended on it and did not restore pre-existing functions. A completed-apply stale check blocked recovery after a half-apply. Lean self-update treated a foreign `athlete_id` as a silent zero-row update.
+- Patch: Rewrite deparsed `users`, `users_1`, and enum-cast role predicates through `users_own_authorization`, preserving RESTRICTIVE. Snapshot and restore functions and triggers. Drop dependent policies before dropping created functions. Recover re-apply when the apply marker is incomplete. Lean update calls `athlete_self_update_allowed`, which raises.
+- Red Test: The round-6 suite on `5159cae` failed 12 checks, including rewrite count 0, silent lean mismatch, missing apply marker, and recursion from the unrewritten users.role policy.
+- Green Test: `npx tsc --noEmit` exited 0. `npm run test:rls-policy` and `npm run test:pre-commit` passed on PostgreSQL 16, including both schema shapes, authenticated checks, half-apply recovery, and rollback rehearsal.
+- Regression Guard: `test:rls-policy`.
+- Residual Risk: Live apply, live rollback, and PostgreSQL 18 CI are UNVERIFIED for this revision. MERGE NO. APPLY NO.
+- Recurrence Count: 1
+- Status: Active
+- Audit: 2026-12-15, Jonathan, NACHO round-6. Do not merge. Do not apply live.
 

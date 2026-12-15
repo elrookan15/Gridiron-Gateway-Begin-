@@ -20,6 +20,18 @@ BEGIN
     column_name text NOT NULL DEFAULT '',
     PRIMARY KEY (grantee, table_name, privilege_type, column_name)
   );
+  CREATE TABLE IF NOT EXISTS public.gridiron_rls_apply_state (
+    applied boolean NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS public.gridiron_rls_function_snapshot (
+    proname text PRIMARY KEY,
+    definition text NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS public.gridiron_rls_trigger_snapshot (
+    tgname text NOT NULL,
+    definition text NOT NULL,
+    PRIMARY KEY (tgname)
+  );
   CREATE TABLE IF NOT EXISTS public.gridiron_rls_policy_snapshot (
     tablename text NOT NULL,
     policyname text NOT NULL,
@@ -32,10 +44,17 @@ BEGIN
   );
   REVOKE ALL ON TABLE public.gridiron_rls_privilege_snapshot FROM PUBLIC, anon, authenticated;
   REVOKE ALL ON TABLE public.gridiron_rls_policy_snapshot FROM PUBLIC, anon, authenticated;
+  REVOKE ALL ON TABLE public.gridiron_rls_apply_state FROM PUBLIC, anon, authenticated;
+  REVOKE ALL ON TABLE public.gridiron_rls_function_snapshot FROM PUBLIC, anon, authenticated;
+  REVOKE ALL ON TABLE public.gridiron_rls_trigger_snapshot FROM PUBLIC, anon, authenticated;
   ALTER TABLE public.gridiron_rls_privilege_snapshot ENABLE ROW LEVEL SECURITY;
   ALTER TABLE public.gridiron_rls_policy_snapshot ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE public.gridiron_rls_apply_state ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE public.gridiron_rls_function_snapshot ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE public.gridiron_rls_trigger_snapshot ENABLE ROW LEVEL SECURITY;
 
   IF EXISTS (SELECT 1 FROM public.gridiron_rls_privilege_snapshot)
+     AND EXISTS (SELECT 1 FROM public.gridiron_rls_apply_state WHERE applied)
      AND to_regclass('public.athlete_profiles') IS NOT NULL
      AND NOT EXISTS (
        SELECT 1 FROM pg_policies
@@ -85,6 +104,45 @@ BEGIN
        ) THEN
       RAISE EXCEPTION 'policy snapshot does not match live policies';
     END IF;
+
+    INSERT INTO public.gridiron_rls_function_snapshot (proname, definition)
+    SELECT p.proname, pg_get_functiondef(p.oid)
+    FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public'
+      AND p.proname IN (
+        'fn_guard_contact_authorized',
+        'fn_guard_contact_authorized_insert',
+        'fn_athlete_owner_match',
+        'athlete_assert_self',
+        'athlete_self_update_allowed',
+        'athlete_private_academics',
+        'users_own_contact',
+        'users_own_authorization',
+        'fn_revoke_contact_authorization',
+        'fn_apply_parental_consent_authorization',
+        'gridiron_rewrite_users_role_expr'
+      )
+    ON CONFLICT DO NOTHING;
+
+    INSERT INTO public.gridiron_rls_trigger_snapshot (tgname, definition)
+    SELECT t.tgname, pg_get_triggerdef(t.oid)
+    FROM pg_trigger t
+    JOIN pg_class c ON c.oid = t.tgrelid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public'
+      AND NOT t.tgisinternal
+      AND t.tgname IN (
+        'trg_guard_contact_authorized',
+        'trg_guard_contact_authorized_insert',
+        'trg_athlete_owner_match',
+        'trg_apply_parental_consent'
+      )
+    ON CONFLICT DO NOTHING;
+  END IF;
+
+  IF NOT EXISTS (SELECT 1 FROM public.gridiron_rls_apply_state) THEN
+    INSERT INTO public.gridiron_rls_apply_state (applied) VALUES (false);
   END IF;
 END $$;
 
@@ -697,6 +755,65 @@ BEGIN
 END $$;
 
 DO $$
+BEGIN
+  IF to_regclass('public.athlete_profiles') IS NULL THEN
+    RETURN;
+  END IF;
+  EXECUTE $fn$
+    CREATE OR REPLACE FUNCTION public.athlete_assert_self(target text)
+    RETURNS void
+    LANGUAGE plpgsql
+    SECURITY DEFINER
+    SET search_path = public, pg_temp
+    AS $body$
+    DECLARE
+      owned boolean := false;
+    BEGIN
+      IF auth.uid() IS NULL OR target IS NULL OR target = '' THEN
+        RAISE EXCEPTION 'athlete self check requires the athlete session' USING ERRCODE = '42501';
+      END IF;
+      IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'athlete_profiles' AND column_name = 'user_id'
+      ) THEN
+        SELECT EXISTS (
+          SELECT 1 FROM public.athlete_profiles WHERE user_id = auth.uid() AND user_id::text = target
+        ) INTO owned;
+      ELSIF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'athlete_profiles' AND column_name = 'athlete_id'
+      ) THEN
+        SELECT EXISTS (
+          SELECT 1 FROM public.athlete_profiles
+          WHERE athlete_id = target AND athlete_id = auth.uid()::text
+        ) INTO owned;
+      END IF;
+      IF NOT owned THEN
+        RAISE EXCEPTION 'athlete_id does not match the authenticated user' USING ERRCODE = '42501';
+      END IF;
+    END;
+    $body$
+  $fn$;
+  EXECUTE 'REVOKE ALL ON FUNCTION public.athlete_assert_self(text) FROM PUBLIC, anon';
+  EXECUTE 'GRANT EXECUTE ON FUNCTION public.athlete_assert_self(text) TO authenticated';
+  EXECUTE $fn$
+    CREATE OR REPLACE FUNCTION public.athlete_self_update_allowed(target text)
+    RETURNS boolean
+    LANGUAGE plpgsql
+    SECURITY DEFINER
+    SET search_path = public, pg_temp
+    AS $body$
+    BEGIN
+      PERFORM public.athlete_assert_self(target);
+      RETURN true;
+    END;
+    $body$
+  $fn$;
+  EXECUTE 'REVOKE ALL ON FUNCTION public.athlete_self_update_allowed(text) FROM PUBLIC, anon';
+  EXECUTE 'GRANT EXECUTE ON FUNCTION public.athlete_self_update_allowed(text) TO authenticated';
+END $$;
+
+DO $$
 DECLARE
   writable text[] := ARRAY[
     'first_name', 'last_name', 'grad_year', 'grad_class', 'primary_position',
@@ -735,7 +852,7 @@ BEGIN
     SELECT 1 FROM information_schema.columns
     WHERE table_schema = 'public' AND table_name = 'athlete_profiles' AND column_name = 'athlete_id'
   ) THEN
-    owner_predicate := 'athlete_id = auth.uid()::text';
+    owner_predicate := 'public.athlete_self_update_allowed(athlete_id)';
   ELSE
     RAISE EXCEPTION 'athlete_profiles has no owner key; self-update cannot fail open';
   END IF;
@@ -921,41 +1038,71 @@ BEGIN
   END IF;
 END $$;
 
+CREATE OR REPLACE FUNCTION public.gridiron_rewrite_users_role_expr(expr text)
+RETURNS text
+LANGUAGE plpgsql
+IMMUTABLE
+AS $$
+DECLARE
+  rewritten text := expr;
+BEGIN
+  IF rewritten IS NULL THEN
+    RETURN NULL;
+  END IF;
+  rewritten := regexp_replace(rewritten, 'FROM[[:space:]]+(public\.)?users([[:space:]]+(AS[[:space:]]+)?[a-zA-Z_][a-zA-Z0-9_]*)?', 'FROM public.users_own_authorization() caller', 'gi');
+  rewritten := regexp_replace(rewritten, '\([[:space:]]*users(_[0-9]+)?\.id[[:space:]]*=[[:space:]]*auth\.uid\(\)[[:space:]]*\)', 'TRUE', 'gi');
+  rewritten := regexp_replace(rewritten, 'users(_[0-9]+)?\.id[[:space:]]*=[[:space:]]*auth\.uid\(\)', 'TRUE', 'gi');
+  rewritten := regexp_replace(rewritten, '\([[:space:]]*users(_[0-9]+)?\.role(::[a-zA-Z0-9_]+)?[[:space:]]*\)', 'caller.role', 'gi');
+  rewritten := regexp_replace(rewritten, 'users(_[0-9]+)?\.role(::[a-zA-Z0-9_]+)?', 'caller.role', 'gi');
+  rewritten := regexp_replace(
+    rewritten,
+    'caller\.role([[:space:]]*(=|<>|!=)[[:space:]]*\(?)(''[^'']*''::[a-zA-Z_][a-zA-Z0-9_]*)',
+    'caller.role\1(\3)::text',
+    'gi'
+  );
+  RETURN rewritten;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.gridiron_rewrite_users_role_expr(text) FROM PUBLIC, anon, authenticated;
+
 DO $$
 DECLARE
   pol record;
   new_qual text;
   new_check text;
 BEGIN
+  IF to_regprocedure('public.users_own_authorization()') IS NULL THEN
+    RETURN;
+  END IF;
   FOR pol IN
-    SELECT schemaname, tablename, policyname, qual, with_check, cmd, roles
+    SELECT schemaname, tablename, policyname, qual, with_check, cmd, roles, permissive
     FROM pg_policies
     WHERE schemaname = 'public'
       AND (
-        coalesce(qual, '') LIKE '%users.role%'
-        OR coalesce(with_check, '') LIKE '%users.role%'
+        coalesce(qual, '') ~ 'users(_[0-9]+)?\.role'
+        OR coalesce(with_check, '') ~ 'users(_[0-9]+)?\.role'
       )
   LOOP
-    new_qual := pol.qual;
-    new_check := pol.with_check;
-    IF new_qual IS NOT NULL THEN
-      new_qual := replace(new_qual, 'FROM users', 'FROM public.users_own_authorization() caller');
-      new_qual := replace(new_qual, 'FROM public.users', 'FROM public.users_own_authorization() caller');
-      new_qual := replace(new_qual, 'users.id = auth.uid() AND users.role', 'caller.role');
-      new_qual := replace(new_qual, 'users.role', 'caller.role');
-    END IF;
-    IF new_check IS NOT NULL THEN
-      new_check := replace(new_check, 'FROM users', 'FROM public.users_own_authorization() caller');
-      new_check := replace(new_check, 'FROM public.users', 'FROM public.users_own_authorization() caller');
-      new_check := replace(new_check, 'users.id = auth.uid() AND users.role', 'caller.role');
-      new_check := replace(new_check, 'users.role', 'caller.role');
-    END IF;
+    new_qual := public.gridiron_rewrite_users_role_expr(pol.qual);
+    new_check := public.gridiron_rewrite_users_role_expr(pol.with_check);
     EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', pol.policyname, pol.tablename);
     EXECUTE format(
-      'CREATE POLICY %I ON public.%I FOR %s TO authenticated%s%s',
+      'CREATE POLICY %I ON public.%I AS %s FOR %s TO %s%s%s',
       pol.policyname,
       pol.tablename,
+      CASE WHEN pol.permissive = 'RESTRICTIVE' THEN 'RESTRICTIVE' ELSE 'PERMISSIVE' END,
       pol.cmd,
+      CASE
+        WHEN pol.roles IS NULL OR cardinality(pol.roles) = 0 THEN 'PUBLIC'
+        ELSE (
+          SELECT string_agg(
+            CASE WHEN role_name IN ('public', 'PUBLIC', '-') THEN 'PUBLIC' ELSE quote_ident(role_name) END,
+            ', '
+          )
+          FROM unnest(pol.roles) AS role_name
+        )
+      END,
       CASE WHEN new_qual IS NULL THEN '' ELSE ' USING (' || new_qual || ')' END,
       CASE WHEN new_check IS NULL THEN '' ELSE ' WITH CHECK (' || new_check || ')' END
     );
@@ -1004,6 +1151,26 @@ BEGIN
   $fn$;
   EXECUTE 'REVOKE ALL ON FUNCTION public.athlete_assert_self(text) FROM PUBLIC, anon';
   EXECUTE 'GRANT EXECUTE ON FUNCTION public.athlete_assert_self(text) TO authenticated';
+  EXECUTE $fn$
+    CREATE OR REPLACE FUNCTION public.athlete_self_update_allowed(target text)
+    RETURNS boolean
+    LANGUAGE plpgsql
+    SECURITY DEFINER
+    SET search_path = public, pg_temp
+    AS $body$
+    BEGIN
+      PERFORM public.athlete_assert_self(target);
+      RETURN true;
+    END;
+    $body$
+  $fn$;
+  EXECUTE 'REVOKE ALL ON FUNCTION public.athlete_self_update_allowed(text) FROM PUBLIC, anon';
+  EXECUTE 'GRANT EXECUTE ON FUNCTION public.athlete_self_update_allowed(text) TO authenticated';
+END $$;
+
+DO $$
+BEGIN
+  UPDATE public.gridiron_rls_apply_state SET applied = true;
 END $$;
 
 -- Rollback notes (operator only, after a completed apply; do not apply this migration live from the PR):

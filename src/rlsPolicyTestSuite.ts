@@ -134,7 +134,9 @@ check(
     rollback.indexOf("rollback refused to invent grants") >= 0 &&
     rollback.indexOf("DROP TRIGGER IF EXISTS trg_guard_contact_authorized") >
       rollback.indexOf("rollback refused to invent grants") &&
-    rollback.includes("DROP FUNCTION IF EXISTS public.fn_guard_contact_authorized_insert") &&
+    rollback.includes("fn_guard_contact_authorized_insert") &&
+    rollback.includes("gridiron_rls_function_snapshot") &&
+    rollback.indexOf("DROP POLICY IF EXISTS") < rollback.indexOf("users_own_authorization") &&
     rollback.includes("TO %s") &&
     rollback.includes("role_name IN ('public', 'PUBLIC', '-')") &&
     rollback.includes("gridiron_rls_privilege_snapshot") &&
@@ -285,6 +287,7 @@ VALUES ('ath-fixture', 'Fixture', 'Athlete', 2027, 'QB', 3);
 `;
 
 const COMPOSITE_DDL = `
+CREATE TYPE user_role AS ENUM ('ATHLETE', 'HEAD_COACH', 'COMPLIANCE_OFFICER');
 CREATE TYPE division_tier_enum AS ENUM ('FBS_POWER_4', 'FBS_GROUP_OF_5', 'FCS', 'D2', 'D3', 'NAIA', 'JUCO', 'PREP');
 CREATE TYPE program_data_source AS ENUM ('cfbd_api', 'sidearm_scrape', 'csv_bulk', 'manual');
 CREATE TYPE coach_staff_role AS ENUM ('Head Coach', 'Offensive Coordinator', 'Defensive Coordinator', 'Position Coach', 'Recruiting Coordinator', 'Other');
@@ -306,7 +309,7 @@ CREATE TABLE college_coaches (
 );
 CREATE TABLE users (
   id UUID PRIMARY KEY,
-  role TEXT NOT NULL,
+  role user_role NOT NULL,
   guardian_id UUID,
   first_name TEXT NOT NULL,
   last_name TEXT NOT NULL,
@@ -385,7 +388,19 @@ ALTER TABLE public.users ENABLE ROW LEVEL SECURITY;
 CREATE POLICY stray_open ON public.users FOR SELECT TO authenticated USING (true);
 CREATE POLICY college_coaches_public_read ON public.users FOR SELECT TO authenticated USING (true);
 CREATE POLICY athlete_profiles_public_read ON public.athlete_profiles FOR UPDATE TO authenticated USING (true) WITH CHECK (true);
-CREATE POLICY users_restrictive_hold ON public.users AS RESTRICTIVE FOR SELECT TO authenticated USING (true);
+CREATE POLICY users_restrictive_hold ON public.users AS RESTRICTIVE FOR SELECT TO authenticated
+  USING (EXISTS (
+    SELECT 1 FROM public.users
+    WHERE users.id = auth.uid() AND users.role = 'ATHLETE'::user_role
+  ));
+CREATE POLICY users_select_authenticated ON public.users FOR SELECT TO authenticated
+  USING (
+    id = auth.uid()
+    OR EXISTS (
+      SELECT 1 FROM public.users
+      WHERE users.id = auth.uid() AND users.role = 'HEAD_COACH'::user_role
+    )
+  );
 INSERT INTO public.program_directory (id, institution_name, classification, data_source)
 VALUES ('prog-fixture', 'Fixture Program', 'fcs', 'cfbd_api');
 INSERT INTO public.coaching_staff (id, program_id, full_name, title, staff_page_url, source, is_active)
@@ -506,7 +521,7 @@ function executeShapes(): void {
       port,
       "gg_rls_lean",
       `CREATE POLICY athlete_profiles_self_update ON public.athlete_profiles FOR UPDATE TO authenticated
-         USING (athlete_id = auth.uid()::text) WITH CHECK (athlete_id = auth.uid()::text);`,
+         USING (public.athlete_self_update_allowed(athlete_id)) WITH CHECK (public.athlete_self_update_allowed(athlete_id));`,
     );
     check("lean self-update policy restored for the remaining checks", recreateSelf.status === 0, recreateSelf.output);
     const leanSelf = runPsql(
@@ -560,18 +575,31 @@ function executeShapes(): void {
       "gg_rls_lean",
       `SELECT set_config('request.jwt.claim.sub', '11111111-1111-1111-1111-111111111111', false);
        SET ROLE authenticated;
-       DO $$
-       BEGIN
-         PERFORM public.athlete_assert_self('ath-fixture');
-         RAISE EXCEPTION 'silent';
-       EXCEPTION WHEN insufficient_privilege THEN
-         RAISE NOTICE '42501';
-       END $$;`,
+       UPDATE public.athlete_profiles SET first_name = 'Nope' WHERE athlete_id = 'ath-fixture';`,
     );
     check(
       "lean athlete_id that is not the auth uid raises instead of a silent no-op",
-      leanMismatch.status === 0 && leanMismatch.output.includes("42501"),
+      leanMismatch.status !== 0 && /42501|does not match/i.test(leanMismatch.output),
       leanMismatch.output.trim(),
+    );
+    const halfApply = runPsql(
+      psql,
+      port,
+      "gg_rls_lean",
+      "UPDATE public.gridiron_rls_apply_state SET applied = false; DROP POLICY athlete_profiles_self_update ON public.athlete_profiles;",
+    );
+    check("lean half-apply marker cleared", halfApply.status === 0, halfApply.output);
+    const recovered = runPsql(psql, port, "gg_rls_lean", migration);
+    const recoveredPolicy = runPsql(
+      psql,
+      port,
+      "gg_rls_lean",
+      "SELECT count(*) FROM pg_policies WHERE tablename = 'athlete_profiles' AND policyname = 'athlete_profiles_self_update';",
+    );
+    check(
+      "lean half-apply recovers on re-apply",
+      recovered.status === 0 && recoveredPolicy.output.trim() === "1",
+      `${recovered.output.trim()} policy=${recoveredPolicy.output.trim()}`,
     );
     const leanRollback = runPsql(psql, port, "gg_rls_lean", rollbackSql);
     check("lean schema rollback completes", leanRollback.status === 0, leanRollback.output);
@@ -634,6 +662,32 @@ function executeShapes(): void {
       "SELECT count(*) FROM pg_policies WHERE tablename = 'users' AND policyname = 'users_restrictive_hold' AND permissive = 'RESTRICTIVE';",
     );
     check("composite migration preserves a restrictive policy", restrictive.output.trim() === "1", restrictive.output.trim());
+    const rewritten = runPsql(
+      psql,
+      port,
+      "gg_rls_composite",
+      `SELECT count(*) FROM pg_policies
+       WHERE schemaname = 'public'
+         AND (
+           coalesce(qual, '') LIKE '%users_own_authorization%'
+           OR coalesce(with_check, '') LIKE '%users_own_authorization%'
+         )
+         AND coalesce(qual, '') NOT LIKE '%users.role%'
+         AND coalesce(with_check, '') NOT LIKE '%users.role%';`,
+    );
+    check("composite migration rewrites users.role policies through the scoped function", Number(rewritten.output.trim()) >= 1, rewritten.output.trim());
+    const restrictiveRewrite = runPsql(
+      psql,
+      port,
+      "gg_rls_composite",
+      `SELECT permissive || ' ' || coalesce(qual, '') FROM pg_policies
+       WHERE tablename = 'users' AND policyname = 'users_restrictive_hold';`,
+    );
+    check(
+      "composite rewrite keeps the restrictive users.role policy restrictive",
+      restrictiveRewrite.output.startsWith("RESTRICTIVE") && restrictiveRewrite.output.includes("users_own_authorization"),
+      restrictiveRewrite.output.trim(),
+    );
     const writeGrant = runPsql(
       psql,
       port,
@@ -894,13 +948,37 @@ function executeShapes(): void {
       "SELECT count(*) FROM pg_policies WHERE tablename = 'users' AND policyname = 'stray_open';",
     );
     check("composite rollback restores the snapshotted users policy", restoredStray.output.trim() === "1", restoredStray.output.trim());
+    const restoredApply = runPsql(
+      psql,
+      port,
+      "gg_rls_composite",
+      "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'public' AND p.proname = 'fn_apply_parental_consent_authorization';",
+    );
+    check("composite rollback restores the pre-existing consent apply function", restoredApply.output.trim() === "1", restoredApply.output.trim());
+    const restoredAuthz = runPsql(
+      psql,
+      port,
+      "gg_rls_composite",
+      "SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'public' AND p.proname = 'users_own_authorization';",
+    );
+    check("composite rollback drops users_own_authorization after policies no longer depend on it", restoredAuthz.output.trim() === "0", restoredAuthz.output.trim());
     const hardenedGone = runPsql(
       psql,
       port,
       "gg_rls_composite",
       "SELECT count(*) FROM pg_policies WHERE tablename = 'users' AND policyname = 'users_select_authenticated';",
     );
-    check("composite rollback drops the hardening users policy", hardenedGone.output.trim() === "0", hardenedGone.output.trim());
+    const restoredUsersPolicy = runPsql(
+      psql,
+      port,
+      "gg_rls_composite",
+      "SELECT coalesce(qual, '') FROM pg_policies WHERE tablename = 'users' AND policyname = 'users_select_authenticated';",
+    );
+    check(
+      "composite rollback restores the snapshotted users read policy",
+      hardenedGone.output.trim() === "1" && restoredUsersPolicy.output.includes("users") && !restoredUsersPolicy.output.includes("users_own_authorization"),
+      restoredUsersPolicy.output.trim(),
+    );
     const compositeGrant = runPsql(
       psql,
       port,

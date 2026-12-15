@@ -1,7 +1,9 @@
 -- Executable rollback for 20261215010000_athlete_column_split_and_ingest_rls.sql.
 -- Do not run this from the pull request. An operator runs it only to reverse a completed apply.
 -- The snapshot check runs before any guard is dropped. The whole script is one transaction.
--- It restores the privilege and policy snapshot captured before the first apply.
+-- Current policies are dropped before functions they reference. Snapshot policies, grants,
+-- pre-existing functions, and pre-existing triggers are restored. Functions and triggers that
+-- did not exist before the apply are dropped only after those restores.
 -- It does not invent table SELECT. A missing snapshot raises and leaves grants unchanged.
 
 BEGIN;
@@ -18,30 +20,13 @@ BEGIN
 END $$;
 
 DO $$
-BEGIN
-  IF to_regclass('public.athlete_profiles') IS NOT NULL THEN
-    EXECUTE 'DROP TRIGGER IF EXISTS trg_guard_contact_authorized ON public.athlete_profiles';
-    EXECUTE 'DROP TRIGGER IF EXISTS trg_guard_contact_authorized_insert ON public.athlete_profiles';
-    EXECUTE 'DROP TRIGGER IF EXISTS trg_athlete_owner_match ON public.athlete_profiles';
-  END IF;
-END $$;
-
-DROP FUNCTION IF EXISTS public.fn_guard_contact_authorized();
-DROP FUNCTION IF EXISTS public.fn_guard_contact_authorized_insert();
-DROP FUNCTION IF EXISTS public.fn_athlete_owner_match();
-DROP FUNCTION IF EXISTS public.athlete_assert_self(text);
-DROP FUNCTION IF EXISTS public.athlete_private_academics();
-DROP FUNCTION IF EXISTS public.users_own_contact();
-DROP FUNCTION IF EXISTS public.users_own_authorization();
-DROP FUNCTION IF EXISTS public.fn_revoke_contact_authorization(text);
-
-DO $$
 DECLARE
   target text;
   col text;
   snap record;
   role_list text;
   role_name text;
+  fn text;
 BEGIN
   FOREACH target IN ARRAY ARRAY['athlete_profiles', 'college_coaches', 'program_directory', 'coaching_staff', 'users']
   LOOP
@@ -113,6 +98,15 @@ BEGIN
     );
   END LOOP;
 
+  IF to_regclass('public.gridiron_rls_function_snapshot') IS NOT NULL THEN
+    FOR snap IN
+      SELECT proname, definition
+      FROM public.gridiron_rls_function_snapshot
+    LOOP
+      EXECUTE snap.definition;
+    END LOOP;
+  END IF;
+
   FOR snap IN
     SELECT tablename, policyname, permissive, roles, cmd, qual, with_check
     FROM public.gridiron_rls_policy_snapshot
@@ -147,8 +141,59 @@ BEGIN
     );
   END LOOP;
 
+  IF to_regclass('public.athlete_profiles') IS NOT NULL THEN
+    EXECUTE 'DROP TRIGGER IF EXISTS trg_guard_contact_authorized ON public.athlete_profiles';
+    EXECUTE 'DROP TRIGGER IF EXISTS trg_guard_contact_authorized_insert ON public.athlete_profiles';
+    EXECUTE 'DROP TRIGGER IF EXISTS trg_athlete_owner_match ON public.athlete_profiles';
+  END IF;
+
+  IF to_regclass('public.gridiron_rls_trigger_snapshot') IS NOT NULL THEN
+    FOR snap IN
+      SELECT t.tgname, c.relname
+      FROM pg_trigger t
+      JOIN pg_class c ON c.oid = t.tgrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      JOIN public.gridiron_rls_trigger_snapshot s ON s.tgname = t.tgname
+      WHERE n.nspname = 'public' AND NOT t.tgisinternal
+    LOOP
+      EXECUTE format('DROP TRIGGER IF EXISTS %I ON public.%I', snap.tgname, snap.relname);
+    END LOOP;
+    FOR snap IN
+      SELECT tgname, definition
+      FROM public.gridiron_rls_trigger_snapshot
+    LOOP
+      EXECUTE snap.definition;
+    END LOOP;
+  END IF;
+
+  FOREACH fn IN ARRAY ARRAY[
+    'public.athlete_self_update_allowed(text)',
+    'public.athlete_assert_self(text)',
+    'public.athlete_private_academics()',
+    'public.users_own_contact()',
+    'public.users_own_authorization()',
+    'public.fn_revoke_contact_authorization(text)',
+    'public.fn_athlete_owner_match()',
+    'public.fn_guard_contact_authorized()',
+    'public.fn_guard_contact_authorized_insert()',
+    'public.gridiron_rewrite_users_role_expr(text)'
+  ]
+  LOOP
+    IF to_regclass('public.gridiron_rls_function_snapshot') IS NULL
+       OR NOT EXISTS (
+         SELECT 1
+         FROM public.gridiron_rls_function_snapshot
+         WHERE proname = split_part(replace(fn, 'public.', ''), '(', 1)
+       ) THEN
+      EXECUTE 'DROP FUNCTION IF EXISTS ' || fn;
+    END IF;
+  END LOOP;
+
   DROP TABLE IF EXISTS public.gridiron_rls_privilege_snapshot;
   DROP TABLE IF EXISTS public.gridiron_rls_policy_snapshot;
+  DROP TABLE IF EXISTS public.gridiron_rls_function_snapshot;
+  DROP TABLE IF EXISTS public.gridiron_rls_trigger_snapshot;
+  DROP TABLE IF EXISTS public.gridiron_rls_apply_state;
 END $$;
 
 COMMIT;
