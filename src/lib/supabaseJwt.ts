@@ -1,0 +1,39 @@
+/**
+ * Server-side Supabase access-token verification.
+ * Uses the project URL and anon/publishable key only. Never the service role.
+ */
+import { createClient } from "@supabase/supabase-js";
+
+export type SupabaseJwtResult =
+  | { ok: true; userId: string; gatewayRole: string | null }
+  | { ok: false; reason: "unconfigured" | "invalid" };
+
+function jwtVerifierConfig(): { url: string; anonKey: string } | null {
+  const url = (process.env.SUPABASE_URL ?? process.env.VITE_SUPABASE_URL ?? "").trim();
+  const anonKey = (process.env.SUPABASE_ANON_KEY ?? process.env.VITE_SUPABASE_ANON_KEY ?? "").trim();
+  if (!url || !anonKey) return null;
+  return { url, anonKey };
+}
+
+export function isSupabaseJwtVerifierConfigured(): boolean {
+  return jwtVerifierConfig() !== null;
+}
+
+export async function verifySupabaseAccessToken(token: string): Promise<SupabaseJwtResult> {
+  const config = jwtVerifierConfig();
+  if (!config) return { ok: false, reason: "unconfigured" };
+  if (!token) return { ok: false, reason: "invalid" };
+
+  const client = createClient(config.url, config.anonKey, {
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+  });
+  const { data, error } = await client.auth.getUser(token);
+  if (error || !data.user) return { ok: false, reason: "invalid" };
+
+  const roleValue = data.user.app_metadata?.gateway_role;
+  return {
+    ok: true,
+    userId: data.user.id,
+    gatewayRole: typeof roleValue === "string" ? roleValue : null,
+  };
+}

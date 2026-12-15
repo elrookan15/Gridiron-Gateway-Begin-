@@ -18,6 +18,7 @@ import {
   createRateLimiter,
   isContactMethod,
   requireApiAuth,
+  requireGatewayRoles,
   requireWebhookSecret,
   safeEqual,
   sanitizeErrorMessage,
@@ -38,6 +39,7 @@ import type {
   NilRegulatoryPlane,
 } from "./src/types";
 import { canReleaseNilEscrow } from "./src/lib/rallySafeReleaseGate";
+import { verifySupabaseAccessToken } from "./src/lib/supabaseJwt";
 import {
   isDirectoryPostgresConfigured,
   persistCoachesToPostgres,
@@ -451,7 +453,7 @@ app.post("/api/v1/admin/scrape-sidearm", adminRateLimit, async (req, res) => {
  * Admin: JUCO/Prep CSV import — real parse via parseSchoolsCsv when csvText provided.
  * SchoolsCsvImporter depends on this contract (programsUpserted / coachesUpserted).
  */
-app.post("/api/v1/admin/import-schools-csv", adminRateLimit, async (req, res) => {
+app.post("/api/v1/admin/import-schools-csv", adminRateLimit, requireGatewayRoles(["HEAD_COACH_GM", "COMPLIANCE_OFFICER"]), async (req, res) => {
   try {
     const csvText = typeof req.body?.csvText === "string" ? req.body.csvText : "";
     if (!csvText.trim()) {
@@ -712,77 +714,85 @@ interface ParentConsentDbRecord {
 const LASER_COMBINE_DB: LaserCombineRecord[] = [];
 const PARENT_CONSENT_DB: ParentConsentDbRecord[] = [];
 
+async function ingestLaserReading(req: express.Request, res: express.Response) {
+  try {
+    const {
+      athleteName,
+      combineEventName,
+      laserFortyTime,
+      laserShuttleTime,
+      laserThreeConeTime,
+      verticalJumpInches,
+      broadJumpInches,
+    } = req.body ?? {};
+
+    if (typeof athleteName !== "string" || !athleteName.trim()) {
+      return res.status(400).json({
+        error: "MISSING_LASER_TELEMETRY",
+        message: "athleteName is required.",
+      });
+    }
+
+    const forty = Number(laserFortyTime);
+    if (!Number.isFinite(forty) || forty <= 0) {
+      return res.status(400).json({
+        error: "MISSING_LASER_TELEMETRY",
+        message: "laserFortyTime must be a positive number.",
+      });
+    }
+
+    const record: LaserCombineRecord = {
+      id: `las_${Date.now()}`,
+      athleteName: athleteName.trim(),
+      combineEventName:
+        typeof combineEventName === "string" && combineEventName.trim()
+          ? combineEventName.trim()
+          : "Regional Combine Showcase",
+      laserFortyTime: forty,
+      laserShuttleTime: Number(laserShuttleTime) || 0,
+      laserThreeConeTime: Number(laserThreeConeTime) || 0,
+      verticalJumpInches: Number(verticalJumpInches) || 0,
+      broadJumpInches: Number(broadJumpInches) || 0,
+      badge: "⚡ Laser Verified",
+      timestamp: new Date().toISOString(),
+    };
+
+    LASER_COMBINE_DB.unshift(record);
+    const postgres = await persistLaserCombineEntry(record);
+
+    return res.status(201).json({
+      status: "LASER_TIMING_INGESTED",
+      id: record.id,
+      badge: record.badge,
+      athleteName: record.athleteName,
+      combineEventName: record.combineEventName,
+      laserFortyTime: record.laserFortyTime,
+      laserShuttleTime: record.laserShuttleTime,
+      laserThreeConeTime: record.laserThreeConeTime,
+      verticalJumpInches: record.verticalJumpInches,
+      broadJumpInches: record.broadJumpInches,
+      timestamp: record.timestamp,
+      postgresConfigured: isServiceRoleConfigured(),
+      postgres,
+    });
+  } catch (err: unknown) {
+    console.error("Laser ingest error:", err);
+    return res.status(500).json({
+      error: sanitizeErrorMessage(err, "Failed to ingest laser combine telemetry."),
+    });
+  }
+}
+
+app.post("/api/v1/combines/laser-readings", async (req, res) => {
+  await ingestLaserReading(req, res);
+});
+
 app.post(
   "/api/v1/combines/webhooks/laser",
   requireWebhookSecret("x-laser-secret", "LASER_WEBHOOK_SECRET"),
   async (req, res) => {
-    try {
-      const {
-        athleteName,
-        combineEventName,
-        laserFortyTime,
-        laserShuttleTime,
-        laserThreeConeTime,
-        verticalJumpInches,
-        broadJumpInches,
-      } = req.body ?? {};
-
-      if (typeof athleteName !== "string" || !athleteName.trim()) {
-        return res.status(400).json({
-          error: "MISSING_LASER_TELEMETRY",
-          message: "athleteName is required.",
-        });
-      }
-
-      const forty = Number(laserFortyTime);
-      if (!Number.isFinite(forty) || forty <= 0) {
-        return res.status(400).json({
-          error: "MISSING_LASER_TELEMETRY",
-          message: "laserFortyTime must be a positive number.",
-        });
-      }
-
-      const record: LaserCombineRecord = {
-        id: `las_${Date.now()}`,
-        athleteName: athleteName.trim(),
-        combineEventName:
-          typeof combineEventName === "string" && combineEventName.trim()
-            ? combineEventName.trim()
-            : "Regional Combine Showcase",
-        laserFortyTime: forty,
-        laserShuttleTime: Number(laserShuttleTime) || 0,
-        laserThreeConeTime: Number(laserThreeConeTime) || 0,
-        verticalJumpInches: Number(verticalJumpInches) || 0,
-        broadJumpInches: Number(broadJumpInches) || 0,
-        badge: "⚡ Laser Verified",
-        timestamp: new Date().toISOString(),
-      };
-
-      LASER_COMBINE_DB.unshift(record);
-      const postgres = await persistLaserCombineEntry(record);
-
-      return res.status(201).json({
-        status: "LASER_TIMING_INGESTED",
-        id: record.id,
-        badge: record.badge,
-        athleteName: record.athleteName,
-        combineEventName: record.combineEventName,
-        laserFortyTime: record.laserFortyTime,
-        laserShuttleTime: record.laserShuttleTime,
-        laserThreeConeTime: record.laserThreeConeTime,
-        verticalJumpInches: record.verticalJumpInches,
-        broadJumpInches: record.broadJumpInches,
-        timestamp: record.timestamp,
-        postgresConfigured: isServiceRoleConfigured(),
-        postgres,
-      });
-    } catch (err: unknown) {
-      console.error("Laser webhook error:", err);
-      return res.status(500).json({
-        error: sanitizeErrorMessage(err, "Failed to ingest laser combine telemetry."),
-      });
-    }
-  }
+    await ingestLaserReading(req, res);
+  },
 );
 
 app.get("/api/v1/combines/laser-entries", async (_req, res) => {
@@ -1462,37 +1472,57 @@ async function startServer() {
   const wss = new WebSocketServer({ noServer: true });
 
   server.on("upgrade", (request, socket, head) => {
-    const url = request.url || "";
-    if (!url.startsWith("/api/v1/bioscan/stream")) {
-      socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
-      socket.destroy();
-      return;
-    }
+    void (async () => {
+      const url = request.url || "";
+      if (!url.startsWith("/api/v1/bioscan/stream")) {
+        socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+        socket.destroy();
+        return;
+      }
 
-    // Optional token on WS: ?token= or Sec-WebSocket-Protocol
-    const configured = process.env.API_ACCESS_TOKEN?.trim();
-    if (configured) {
       const requestUrl = new URL(url, "http://localhost");
-      const token =
-        requestUrl.searchParams.get("token") ||
-        String(request.headers["sec-websocket-protocol"] || "")
-          .split(",")
-          .map((s) => s.trim())
-          .find(Boolean) ||
-        "";
-      if (!token || !safeEqual(token, configured)) {
+      const protocolToken = String(request.headers["sec-websocket-protocol"] || "")
+        .split(",")
+        .map((part) => part.trim())
+        .find(Boolean) || "";
+      const token = protocolToken || requestUrl.searchParams.get("jwt") || "";
+      const opsToken = process.env.API_ACCESS_TOKEN?.trim();
+      const isProd = process.env.NODE_ENV === "production";
+
+      if (opsToken && token && safeEqual(token, opsToken)) {
+        wss.handleUpgrade(request, socket, head, (ws) => {
+          wss.emit("connection", ws, request);
+        });
+        return;
+      }
+
+      if (!token) {
+        if (!isProd && !opsToken) {
+          wss.handleUpgrade(request, socket, head, (ws) => {
+            wss.emit("connection", ws, request);
+          });
+          return;
+        }
         socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
         socket.destroy();
         return;
       }
-    } else if (IS_PROD) {
-      socket.write("HTTP/1.1 503 Service Unavailable\r\n\r\n");
-      socket.destroy();
-      return;
-    }
 
-    wss.handleUpgrade(request, socket, head, (ws) => {
-      wss.emit("connection", ws, request);
+      const verified = await verifySupabaseAccessToken(token);
+      if (verified.ok === false) {
+        socket.write(verified.reason === "unconfigured" && isProd
+          ? "HTTP/1.1 503 Service Unavailable\r\n\r\n"
+          : "HTTP/1.1 401 Unauthorized\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        wss.emit("connection", ws, request);
+      });
+    })().catch(() => {
+      socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+      socket.destroy();
     });
   });
 

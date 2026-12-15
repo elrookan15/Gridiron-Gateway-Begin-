@@ -1,6 +1,25 @@
 import type { NextFunction, Request, Response } from "express";
 import crypto from "crypto";
 import { resolveStripeWebhookSecret } from "./lib/stripeWebhookSecret";
+import {
+  isSupabaseJwtVerifierConfigured,
+  verifySupabaseAccessToken,
+  type SupabaseJwtResult,
+} from "./lib/supabaseJwt";
+
+type AccessTokenVerifier = (token: string) => Promise<SupabaseJwtResult>;
+
+let accessTokenVerifier: AccessTokenVerifier = verifySupabaseAccessToken;
+
+/** Test-only override. Pass null to restore the live Supabase verifier. */
+export function setAccessTokenVerifierForTests(verifier: AccessTokenVerifier | null): void {
+  accessTokenVerifier = verifier ?? verifySupabaseAccessToken;
+}
+
+export interface AuthenticatedApiRequest extends Request {
+  gatewayUserId?: string;
+  gatewayRole?: string | null;
+}
 
 const IS_PROD = process.env.NODE_ENV === "production";
 
@@ -18,22 +37,33 @@ export function sanitizeErrorMessage(err: unknown, fallback: string): string {
   return fallback;
 }
 
-/** Require Bearer API token when API_ACCESS_TOKEN is configured (always required in production). */
-export function requireApiAuth(req: Request, res: Response, next: NextFunction): void {
-  const configured = process.env.API_ACCESS_TOKEN?.trim();
+function bearerToken(req: Request): string {
+  const header = req.headers.authorization;
+  if (!header?.startsWith("Bearer ")) return "";
+  return header.slice("Bearer ".length).trim();
+}
 
-  if (!configured) {
+/**
+ * Accept a verified Supabase user JWT.
+ * API_ACCESS_TOKEN remains an optional server-to-server ops token and must never ship in the SPA.
+ * Production fail-closed when neither JWT verification nor the ops token is configured.
+ */
+export async function requireApiAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
+  const opsToken = process.env.API_ACCESS_TOKEN?.trim();
+  const jwtReady = isSupabaseJwtVerifierConfigured();
+  const token = bearerToken(req);
+
+  if (!opsToken && !jwtReady) {
     if (IS_PROD) {
       res.status(503).json({
         error: "AUTH_NOT_CONFIGURED",
-        message: "API_ACCESS_TOKEN must be set in production.",
+        message: "Production API auth requires Supabase JWT verification or a server ops token.",
       });
       return;
     }
-    // Dev convenience: open APIs with a loud warning once per process
     if (!(globalThis as { __ggAuthWarn?: boolean }).__ggAuthWarn) {
       console.warn(
-        "[Security] API_ACCESS_TOKEN unset — API routes are open in development. Set a token before deploy."
+        "[Security] JWT verifier and API_ACCESS_TOKEN unset — API routes are open in development.",
       );
       (globalThis as { __ggAuthWarn?: boolean }).__ggAuthWarn = true;
     }
@@ -41,19 +71,58 @@ export function requireApiAuth(req: Request, res: Response, next: NextFunction):
     return;
   }
 
-  const header = req.headers.authorization;
-  if (!header?.startsWith("Bearer ")) {
+  if (!token) {
     res.status(401).json({ error: "UNAUTHORIZED", message: "Missing Bearer token." });
     return;
   }
 
-  const token = header.slice("Bearer ".length).trim();
-  if (!safeEqual(token, configured)) {
+  if (opsToken && safeEqual(token, opsToken)) {
+    next();
+    return;
+  }
+
+  if (!jwtReady) {
     res.status(401).json({ error: "UNAUTHORIZED", message: "Invalid API token." });
     return;
   }
 
+  const verified = await accessTokenVerifier(token);
+  if (verified.ok === false) {
+    res.status(verified.reason === "unconfigured" ? 503 : 401).json({
+      error: verified.reason === "unconfigured" ? "AUTH_NOT_CONFIGURED" : "UNAUTHORIZED",
+      message: verified.reason === "unconfigured"
+        ? "Supabase JWT verification is not configured."
+        : "Invalid user token.",
+    });
+    return;
+  }
+
+  const authed = req as AuthenticatedApiRequest;
+  authed.gatewayUserId = verified.userId;
+  authed.gatewayRole = verified.gatewayRole;
   next();
+}
+
+export function requireGatewayRoles(roles: readonly string[]) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const role = (req as AuthenticatedApiRequest).gatewayRole;
+    const openDev =
+      !IS_PROD &&
+      !process.env.API_ACCESS_TOKEN?.trim() &&
+      !isSupabaseJwtVerifierConfigured();
+    if (openDev) {
+      next();
+      return;
+    }
+    if (!role || !roles.includes(role)) {
+      res.status(403).json({
+        error: "FORBIDDEN",
+        message: "This route requires a server-set gateway_role claim.",
+      });
+      return;
+    }
+    next();
+  };
 }
 
 /** Shared-secret header auth for ingress webhooks (Catapult / device vendors). */

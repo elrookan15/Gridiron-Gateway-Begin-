@@ -15,6 +15,7 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 | 2026-09-22 | Stripe whsec fail-closed + schema schools DDL split | security / persistence | integration | Active |
 | 2026-12-15 | Strict TypeScript and orphan CI gates | other | qa | Active |
 | 2026-12-15 | Retired host references removed; deploy target TBD | other | devops | Active |
+| 2026-12-15 | SPA callers lacked a user JWT for Express | security | integration | Active |
 
 ## Entries
 
@@ -142,3 +143,17 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Recurrence Count: 1
 - Status: Active
 - Audit: 2026-12-15, Jonathan, remove retired host from repo docs. No deploy.
+
+## [2026-12-15] SPA callers lacked a user JWT for Express
+
+- Category: security
+- Persona: integration
+- File(s): `src/serverSecurity.ts`, `src/lib/supabaseJwt.ts`, `src/lib/spaApiAuth.ts`, `server.ts`, SPA `/api` callers
+- Root Cause: Express required a shared bearer in production, and the SPA never sent it. Laser UI posted the device webhook. BioScan opened the socket with no user token.
+- Patch: Verify Supabase user JWT with `auth.getUser`. SPA sends the session access token. Laser UI posts a JWT route. BioScan sends the user JWT as a WebSocket protocol. Device webhook stays secret-gated.
+- Red Test: `npx tsx src/spaExpressAuthTestSuite.ts` failed before the patch.
+- Green Test: suite passed; production probe on port 3010 returned 401 without a bearer and 401 for an invalid JWT.
+- Regression Guard: `test:spa-express-auth` in CI.
+- Residual Risk: Live `auth.getUser` against the hosted project is UNVERIFIED. Demo mode has no JWT, so production-like auth rejects demo Express calls.
+- Recurrence Count: 1
+- Status: Active

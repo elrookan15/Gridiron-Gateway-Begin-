@@ -1,6 +1,7 @@
 import React, { useCallback, useState } from "react";
 import { VerifiedLaserCombineEntry } from "../types";
 import { Zap, ShieldCheck, RefreshCw } from "lucide-react";
+import { spaApiAuthHeaders } from "../lib/spaApiAuth";
 
 const SEED_ENTRIES: VerifiedLaserCombineEntry[] = [
   {
@@ -45,9 +46,9 @@ export const CombineLaserApiModule: React.FC = () => {
     setIsSyncing(true);
     setError(null);
     try {
-      const response = await fetch("/api/v1/combines/webhooks/laser", {
+      const response = await fetch("/api/v1/combines/laser-readings", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: await spaApiAuthHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify({
           athleteName: "Tariq Lawson",
           athleteId: "rec_tariq_lawson",
@@ -102,7 +103,7 @@ export const CombineLaserApiModule: React.FC = () => {
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-6">
           <div>
             <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-cyan-500/10 border border-cyan-500/30 text-cyan-300 text-xs font-bold uppercase tracking-wider mb-2">
-              <Zap className="w-3.5 h-3.5 text-cyan-400" /> POST /api/v1/combines/webhooks/laser
+              <Zap className="w-3.5 h-3.5 text-cyan-400" /> POST /api/v1/combines/laser-readings
             </div>
             <h1 className="text-2xl sm:text-4xl font-black tracking-tight text-white">
               Verified Combine Laser API Hub
