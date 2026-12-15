@@ -12,7 +12,6 @@ DO $$
 DECLARE
   scouting_columns text[] := ARRAY[
     'athlete_id',
-    'user_id',
     'first_name',
     'last_name',
     'grad_year',
@@ -164,7 +163,15 @@ BEGIN
     AS $body$
     BEGIN
       IF NEW.contact_authorized IS DISTINCT FROM OLD.contact_authorized
-         AND pg_trigger_depth() < 2 THEN
+         AND current_setting('gridiron.consent_write', true) IS DISTINCT FROM 'on'
+         AND NOT (
+           pg_trigger_depth() = 1
+           AND current_user = (
+             SELECT pg_get_userbyid(relowner)
+             FROM pg_class
+             WHERE oid = 'public.athlete_profiles'::regclass
+           )
+         ) THEN
         RAISE EXCEPTION 'contact_authorized may change only through the parental consent trigger'
           USING ERRCODE = '42501';
       END IF;
@@ -447,8 +454,6 @@ DO $$
 DECLARE
   public_columns text[] := ARRAY[
     'id',
-    'role',
-    'guardian_id',
     'first_name',
     'last_name',
     'created_at',
@@ -512,8 +517,15 @@ BEGIN
       ON public.users
       FOR SELECT
       TO authenticated
-      USING (true)
+      USING (id = auth.uid())
   $pol$;
+  EXECUTE 'GRANT SELECT (role) ON TABLE public.users TO authenticated';
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'guardian_id'
+  ) THEN
+    EXECUTE 'GRANT SELECT (guardian_id) ON TABLE public.users TO authenticated';
+  END IF;
 
   IF (
     SELECT count(*) FROM information_schema.columns
@@ -537,6 +549,197 @@ BEGIN
     EXECUTE 'GRANT EXECUTE ON FUNCTION public.users_own_contact() TO authenticated';
   ELSE
     RAISE NOTICE 'users contact columns absent on this schema; own-contact function deferred';
+  END IF;
+END $$;
+
+DO $$
+DECLARE
+  col text;
+  target text;
+BEGIN
+  FOREACH target IN ARRAY ARRAY['athlete_profiles', 'college_coaches', 'program_directory', 'coaching_staff', 'users']
+  LOOP
+    IF to_regclass('public.' || target) IS NULL THEN
+      RAISE NOTICE '% absent on this schema; column write revoke deferred', target;
+      CONTINUE;
+    END IF;
+    FOR col IN
+      SELECT column_name
+      FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = target
+    LOOP
+      EXECUTE format('REVOKE INSERT (%I) ON TABLE public.%I FROM PUBLIC, anon, authenticated', col, target);
+      EXECUTE format('REVOKE UPDATE (%I) ON TABLE public.%I FROM PUBLIC, anon, authenticated', col, target);
+      EXECUTE format('REVOKE REFERENCES (%I) ON TABLE public.%I FROM PUBLIC, anon, authenticated', col, target);
+    END LOOP;
+  END LOOP;
+END $$;
+
+DO $$
+DECLARE
+  writable text[] := ARRAY[
+    'first_name', 'last_name', 'grad_year', 'grad_class', 'primary_position',
+    'secondary_position', 'state', 'city_state', 'high_school', 'star_rating',
+    'height_inches', 'weight_lbs', 'forty_yard_dash', 'vertical_jump_inches', 'position_tier'
+  ];
+  present text[];
+  grant_list text;
+  owner_predicate text;
+BEGIN
+  IF to_regclass('public.athlete_profiles') IS NULL THEN
+    RAISE NOTICE 'athlete_profiles absent on this schema; self-update deferred';
+    RETURN;
+  END IF;
+
+  SELECT coalesce(array_agg(column_name ORDER BY column_name), ARRAY[]::text[])
+    INTO present
+  FROM information_schema.columns
+  WHERE table_schema = 'public'
+    AND table_name = 'athlete_profiles'
+    AND column_name = ANY (writable);
+
+  IF array_length(present, 1) IS NOT NULL THEN
+    SELECT string_agg(format('%I', column_name), ', ')
+      INTO grant_list
+    FROM unnest(present) AS column_name;
+    EXECUTE format('GRANT UPDATE (%s) ON TABLE public.athlete_profiles TO authenticated', grant_list);
+  END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'athlete_profiles' AND column_name = 'user_id'
+  ) THEN
+    EXECUTE 'GRANT SELECT (user_id) ON TABLE public.athlete_profiles TO authenticated';
+    owner_predicate := 'user_id = auth.uid()';
+  ELSIF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'athlete_profiles' AND column_name = 'athlete_id'
+  ) THEN
+    owner_predicate := 'athlete_id = auth.uid()::text';
+  ELSE
+    RAISE NOTICE 'athlete_profiles has no owner key; self-update policy deferred';
+    RETURN;
+  END IF;
+
+  EXECUTE 'DROP POLICY IF EXISTS athlete_profiles_self_update ON public.athlete_profiles';
+  EXECUTE format(
+    'CREATE POLICY athlete_profiles_self_update ON public.athlete_profiles FOR UPDATE TO authenticated USING (%s) WITH CHECK (%s)',
+    owner_predicate,
+    owner_predicate
+  );
+END $$;
+
+DO $$
+BEGIN
+  IF to_regprocedure('public.fn_apply_parental_consent_authorization()') IS NULL THEN
+    RAISE NOTICE 'parental consent apply function absent; consent flag deferred';
+  ELSE
+    EXECUTE $fn$
+      CREATE OR REPLACE FUNCTION public.fn_apply_parental_consent_authorization()
+      RETURNS TRIGGER
+      LANGUAGE plpgsql
+      SECURITY DEFINER
+      SET search_path = public, pg_temp
+      AS $body$
+      DECLARE
+        has_id boolean;
+        has_user_id boolean;
+        has_athlete_pk boolean;
+      BEGIN
+        PERFORM set_config('gridiron.consent_write', 'on', true);
+        SELECT EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = 'athlete_profiles' AND column_name = 'id'
+        ) INTO has_id;
+        SELECT EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = 'athlete_profiles' AND column_name = 'user_id'
+        ) INTO has_user_id;
+        SELECT EXISTS (
+          SELECT 1 FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = 'athlete_profiles' AND column_name = 'athlete_id'
+        ) INTO has_athlete_pk;
+        IF has_id THEN
+          UPDATE public.athlete_profiles SET contact_authorized = TRUE WHERE id::text = NEW.athlete_id;
+        END IF;
+        IF has_user_id THEN
+          UPDATE public.athlete_profiles SET contact_authorized = TRUE WHERE user_id::text = NEW.athlete_id;
+        END IF;
+        IF has_athlete_pk THEN
+          UPDATE public.athlete_profiles SET contact_authorized = TRUE WHERE athlete_id::text = NEW.athlete_id;
+        END IF;
+        RETURN NEW;
+      END;
+      $body$
+    $fn$;
+  END IF;
+
+  EXECUTE $fn$
+    CREATE OR REPLACE FUNCTION public.fn_revoke_contact_authorization(target_athlete text)
+    RETURNS void
+    LANGUAGE plpgsql
+    SECURITY DEFINER
+    SET search_path = public, pg_temp
+    AS $body$
+    BEGIN
+      IF auth.uid() IS NULL OR target_athlete IS DISTINCT FROM auth.uid()::text THEN
+        RAISE EXCEPTION 'contact authorization revoke requires the athlete session'
+          USING ERRCODE = '42501';
+      END IF;
+      PERFORM set_config('gridiron.consent_write', 'on', true);
+      IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'athlete_profiles' AND column_name = 'user_id'
+      ) THEN
+        UPDATE public.athlete_profiles
+        SET contact_authorized = FALSE
+        WHERE user_id::text = target_athlete;
+      END IF;
+      IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'athlete_profiles' AND column_name = 'athlete_id'
+      ) THEN
+        UPDATE public.athlete_profiles
+        SET contact_authorized = FALSE
+        WHERE athlete_id::text = target_athlete;
+      END IF;
+    END;
+    $body$
+  $fn$;
+  EXECUTE 'REVOKE ALL ON FUNCTION public.fn_revoke_contact_authorization(text) FROM PUBLIC, anon';
+  EXECUTE 'GRANT EXECUTE ON FUNCTION public.fn_revoke_contact_authorization(text) TO authenticated';
+END $$;
+
+DO $$
+DECLARE
+  allowed text[] := ARRAY[
+    'athlete_profiles_public_read',
+    'athlete_profiles_self_update',
+    'college_coaches_public_read',
+    'program_directory_public_read',
+    'coaching_staff_public_read',
+    'users_select_authenticated'
+  ];
+  stray record;
+BEGIN
+  FOR stray IN
+    SELECT tablename, policyname
+    FROM pg_policies
+    WHERE schemaname = 'public'
+      AND tablename IN ('athlete_profiles', 'college_coaches', 'program_directory', 'coaching_staff', 'users')
+      AND policyname <> ALL (allowed)
+  LOOP
+    EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', stray.policyname, stray.tablename);
+  END LOOP;
+
+  IF EXISTS (
+    SELECT 1
+    FROM pg_policies
+    WHERE schemaname = 'public'
+      AND tablename IN ('athlete_profiles', 'college_coaches', 'program_directory', 'coaching_staff', 'users')
+      AND policyname <> ALL (allowed)
+  ) THEN
+    RAISE EXCEPTION 'stray permissive policy remains after RLS hardening';
   END IF;
 END $$;
 

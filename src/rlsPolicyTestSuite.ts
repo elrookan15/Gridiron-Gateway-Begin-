@@ -122,7 +122,7 @@ check(
 );
 check(
   "direct contact_authorized updates are rejected outside the consent trigger",
-  sql.includes("fn_guard_contact_authorized") && sql.includes("pg_trigger_depth() < 2"),
+  sql.includes("fn_guard_contact_authorized") && sql.includes("gridiron.consent_write"),
 );
 check("rollback notes point at the executable rollback", sql.includes("Rollback notes") && sql.includes("20261215010000_athlete_column_split_and_ingest_rls.rollback.sql"));
 check(
@@ -224,7 +224,9 @@ function bootstrap(psql: string, port: string, database: string): void {
     DO $$ BEGIN CREATE ROLE anon NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
     DO $$ BEGIN CREATE ROLE authenticated NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
     CREATE SCHEMA IF NOT EXISTS auth;
-    CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT NULL::uuid $$;
+    CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$
+      SELECT NULLIF(current_setting('request.jwt.claim.sub', true), '')::uuid
+    $$;
     `,
   );
   if (boot.status !== 0) {
@@ -317,15 +319,62 @@ INSERT INTO public.users (id, role, first_name, last_name, email, phone, date_of
 VALUES ('11111111-1111-1111-1111-111111111111', 'ATHLETE', 'Fixture', 'Athlete', 'fixture@example.invalid', NULL, NULL);
 INSERT INTO public.athlete_profiles (user_id, primary_position, grad_class, sat_score, contact_authorized)
 VALUES ('11111111-1111-1111-1111-111111111111', 'QB', 2027, 1200, FALSE);
+CREATE TABLE public.parental_consents (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  athlete_id TEXT NOT NULL,
+  parent_name TEXT NOT NULL,
+  parent_email TEXT NOT NULL,
+  relationship TEXT NOT NULL,
+  coppa_consent BOOLEAN NOT NULL,
+  messaging_consent BOOLEAN NOT NULL,
+  biometric_consent BOOLEAN NOT NULL,
+  digital_signature TEXT NOT NULL
+);
+CREATE OR REPLACE FUNCTION public.fn_apply_parental_consent_authorization()
+RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+BEGIN
+  UPDATE public.athlete_profiles SET contact_authorized = TRUE WHERE user_id::text = NEW.athlete_id;
+  RETURN NEW;
+END;
+$$;
+CREATE TRIGGER trg_apply_parental_consent
+  AFTER INSERT ON public.parental_consents
+  FOR EACH ROW
+  EXECUTE FUNCTION public.fn_apply_parental_consent_authorization();
+ALTER TABLE public.users ENABLE ROW LEVEL SECURITY;
+CREATE POLICY stray_open ON public.users FOR SELECT TO authenticated USING (true);
 INSERT INTO public.program_directory (id, institution_name, classification, data_source)
 VALUES ('prog-fixture', 'Fixture Program', 'fcs', 'cfbd_api');
 INSERT INTO public.coaching_staff (id, program_id, full_name, title, staff_page_url, source, is_active)
 VALUES ('staff-fixture', 'prog-fixture', 'Fixture Coach', 'Head Coach', 'https://example.invalid/staff', 'sidearm_scrape', TRUE);
 `;
 
+function permissionDenied(output: string): boolean {
+  return /permission denied|42501/i.test(output);
+}
+
 function assertDenied(psql: string, port: string, database: string, label: string, query: string): void {
   const result = runPsql(psql, port, database, `SET ROLE anon; ${query}`);
-  check(label, result.status !== 0, result.output.trim());
+  check(label, result.status !== 0 && permissionDenied(result.output), result.output.trim());
+}
+
+function assertAuthenticated(
+  psql: string,
+  port: string,
+  database: string,
+  subject: string,
+  label: string,
+  query: string,
+  allowed: boolean,
+): void {
+  const result = runPsql(
+    psql,
+    port,
+    database,
+    `SELECT set_config('request.jwt.claim.sub', '${subject}', false); SET ROLE authenticated; ${query}`,
+  );
+  const ok = allowed ? result.status === 0 : result.status !== 0 && permissionDenied(result.output);
+  check(label, ok, result.output.trim());
 }
 
 function assertAllowed(psql: string, port: string, database: string, label: string, query: string): void {
@@ -374,6 +423,24 @@ function executeShapes(): void {
     check("lean fixture seeded", leanSeed.status === 0, leanSeed.output);
     const leanMigration = runPsql(psql, port, "gg_rls_lean", migration);
     check("lean schema migration completes", leanMigration.status === 0, leanMigration.output);
+    const leanAgain = runPsql(psql, port, "gg_rls_lean", migration);
+    check("lean schema migration is idempotent", leanAgain.status === 0, leanAgain.output);
+    const leanSelf = runPsql(
+      psql,
+      port,
+      "gg_rls_lean",
+      "INSERT INTO public.athlete_profiles (athlete_id, first_name, last_name, grad_year, primary_position, star_rating) VALUES ('11111111-1111-1111-1111-111111111111', 'Self', 'Athlete', 2027, 'QB', 3);",
+    );
+    check("lean self-update fixture seeded", leanSelf.status === 0, leanSelf.output);
+    assertAuthenticated(
+      psql,
+      port,
+      "gg_rls_lean",
+      "11111111-1111-1111-1111-111111111111",
+      "lean authenticated athlete can update own first_name",
+      "UPDATE public.athlete_profiles SET first_name = 'Selfed' WHERE athlete_id = '11111111-1111-1111-1111-111111111111';",
+      true,
+    );
     const leanPolicy = runPsql(
       psql,
       port,
@@ -394,6 +461,13 @@ function executeShapes(): void {
       "SELECT count(*) FROM pg_trigger WHERE tgname = 'trg_guard_contact_authorized_insert';",
     );
     check("lean rollback leaves no contact insert trigger", leanTrigger.output.trim() === "0", leanTrigger.output.trim());
+    const leanGrant = runPsql(
+      psql,
+      port,
+      "gg_rls_lean",
+      "SELECT has_table_privilege('anon', 'public.college_coaches', 'SELECT');",
+    );
+    check("lean rollback restores college_coaches SELECT", leanGrant.output.trim() === "t", leanGrant.output.trim());
 
     const compositeDb = runPsql(psql, port, "postgres", "CREATE DATABASE gg_rls_composite;");
     check("composite database created", compositeDb.status === 0, compositeDb.output);
@@ -402,6 +476,130 @@ function executeShapes(): void {
     check("composite schema applied", compositeSchema.status === 0, compositeSchema.output);
     const compositeMigration = runPsql(psql, port, "gg_rls_composite", migration);
     check("composite schema migration completes", compositeMigration.status === 0, compositeMigration.output);
+    const compositeAgain = runPsql(psql, port, "gg_rls_composite", migration);
+    check("composite schema migration is idempotent", compositeAgain.status === 0, compositeAgain.output);
+    const stray = runPsql(
+      psql,
+      port,
+      "gg_rls_composite",
+      "SELECT count(*) FROM pg_policies WHERE tablename = 'users' AND policyname = 'stray_open';",
+    );
+    check("composite migration drops stray permissive users policy", stray.output.trim() === "0", stray.output.trim());
+    const writeGrant = runPsql(
+      psql,
+      port,
+      "gg_rls_composite",
+      "SELECT has_column_privilege('authenticated', 'public.athlete_profiles', 'sat_score', 'UPDATE');",
+    );
+    check("composite authenticated cannot update sat_score", writeGrant.output.trim() === "f", writeGrant.output.trim());
+    assertDenied(psql, port, "gg_rls_composite", "composite anon cannot select athlete user_id", "SELECT user_id FROM public.athlete_profiles;");
+    assertAuthenticated(
+      psql,
+      port,
+      "gg_rls_composite",
+      "11111111-1111-1111-1111-111111111111",
+      "composite authenticated athlete can select own user_id",
+      "SELECT user_id FROM public.athlete_profiles;",
+      true,
+    );
+    assertAuthenticated(
+      psql,
+      port,
+      "gg_rls_composite",
+      "11111111-1111-1111-1111-111111111111",
+      "composite authenticated athlete can select own role",
+      "SELECT role FROM public.users;",
+      true,
+    );
+    const otherUser = runPsql(
+      psql,
+      port,
+      "gg_rls_composite",
+      `INSERT INTO public.users (id, role, first_name, last_name, email)
+       VALUES ('33333333-3333-3333-3333-333333333333', 'HEAD_COACH', 'Other', 'User', 'other@example.invalid');
+       INSERT INTO public.athlete_profiles (user_id, primary_position, grad_class, star_rating, contact_authorized)
+       VALUES ('33333333-3333-3333-3333-333333333333', 'WR', 2028, 2, FALSE);`,
+    );
+    check("composite second athlete seeded", otherUser.status === 0, otherUser.output);
+    const enumerated = runPsql(
+      psql,
+      port,
+      "gg_rls_composite",
+      `SELECT set_config('request.jwt.claim.sub', '11111111-1111-1111-1111-111111111111', false);
+       SET ROLE authenticated;
+       SELECT count(*) FROM public.users;`,
+    );
+    check(
+      "composite authenticated users read is self-scoped",
+      enumerated.status === 0 && enumerated.output.trim().split("\n").at(-1) === "1",
+      enumerated.output.trim(),
+    );
+    assertAuthenticated(
+      psql,
+      port,
+      "gg_rls_composite",
+      "11111111-1111-1111-1111-111111111111",
+      "composite authenticated athlete can update own star_rating",
+      "UPDATE public.athlete_profiles SET star_rating = 5 WHERE user_id = '11111111-1111-1111-1111-111111111111';",
+      true,
+    );
+    const crossUpdate = runPsql(
+      psql,
+      port,
+      "gg_rls_composite",
+      `SELECT set_config('request.jwt.claim.sub', '11111111-1111-1111-1111-111111111111', false);
+       SET ROLE authenticated;
+       UPDATE public.athlete_profiles SET star_rating = 1 WHERE user_id = '33333333-3333-3333-3333-333333333333';
+       SELECT star_rating FROM public.athlete_profiles WHERE user_id = '33333333-3333-3333-3333-333333333333';`,
+    );
+    check(
+      "composite authenticated athlete cannot update another athlete",
+      crossUpdate.status === 0 && crossUpdate.output.trim().endsWith("2"),
+      crossUpdate.output.trim(),
+    );
+    const nested = runPsql(
+      psql,
+      port,
+      "gg_rls_composite",
+      `CREATE FUNCTION public.zz_nested_contact() RETURNS trigger LANGUAGE plpgsql AS $$
+       BEGIN
+         UPDATE public.athlete_profiles SET contact_authorized = TRUE WHERE user_id = NEW.user_id;
+         RETURN NEW;
+       END $$;
+       CREATE TRIGGER zz_nested_contact AFTER UPDATE OF star_rating ON public.athlete_profiles
+         FOR EACH ROW EXECUTE FUNCTION public.zz_nested_contact();
+       UPDATE public.athlete_profiles SET star_rating = 4 WHERE user_id = '11111111-1111-1111-1111-111111111111';`,
+    );
+    check(
+      "composite nested trigger cannot flip contact_authorized",
+      nested.status !== 0 && nested.output.includes("contact_authorized may change only through the parental consent trigger"),
+      nested.output.trim(),
+    );
+    const dropNested = runPsql(psql, port, "gg_rls_composite", "DROP TRIGGER IF EXISTS zz_nested_contact ON public.athlete_profiles;");
+    check("composite nested trigger removed", dropNested.status === 0, dropNested.output);
+    const consent = runPsql(
+      psql,
+      port,
+      "gg_rls_composite",
+      `INSERT INTO public.parental_consents (
+         athlete_id, parent_name, parent_email, relationship, coppa_consent, messaging_consent, biometric_consent, digital_signature
+       ) VALUES (
+         '11111111-1111-1111-1111-111111111111', 'Parent Name', 'parent@example.invalid', 'MOTHER', TRUE, TRUE, TRUE, 'Parent Name'
+       );
+       SELECT contact_authorized FROM public.athlete_profiles WHERE user_id = '11111111-1111-1111-1111-111111111111';`,
+    );
+    check("composite parental consent sets contact_authorized", consent.status === 0 && consent.output.trim() === "t", consent.output.trim());
+    const revoked = runPsql(
+      psql,
+      port,
+      "gg_rls_composite",
+      `SELECT set_config('request.jwt.claim.sub', '11111111-1111-1111-1111-111111111111', false);
+       SET ROLE authenticated;
+       SELECT public.fn_revoke_contact_authorization('11111111-1111-1111-1111-111111111111');
+       RESET ROLE;
+       SELECT contact_authorized FROM public.athlete_profiles WHERE user_id = '11111111-1111-1111-1111-111111111111';`,
+    );
+    check("composite athlete can revoke contact authorization", revoked.status === 0 && revoked.output.trim().endsWith("f"), revoked.output.trim());
     assertDenied(psql, port, "gg_rls_composite", "composite anon cannot select users.email", "SELECT email FROM public.users;");
     assertDenied(psql, port, "gg_rls_composite", "composite anon cannot select coaching_staff.email", "SELECT email FROM public.coaching_staff;");
     assertDenied(psql, port, "gg_rls_composite", "composite anon cannot select athlete sat_score", "SELECT sat_score FROM public.athlete_profiles;");
@@ -429,6 +627,13 @@ function executeShapes(): void {
       `SELECT count(*) FROM pg_policies WHERE tablename = 'users' AND policyname = 'Users can view public user profiles';`,
     );
     check("composite rollback restores users public read policy", compositePolicy.output.trim() === "1", compositePolicy.output.trim());
+    const compositeGrant = runPsql(
+      psql,
+      port,
+      "gg_rls_composite",
+      "SELECT has_table_privilege('anon', 'public.users', 'SELECT') AND has_table_privilege('anon', 'public.college_coaches', 'SELECT');",
+    );
+    check("composite rollback restores SELECT grants", compositeGrant.output.trim() === "t", compositeGrant.output.trim());
   } finally {
     spawnSync(pgCtl, ["-D", dataDir, "-m", "fast", "stop"], { encoding: "utf8", stdio: "ignore" });
     fs.rmSync(dataDir, { recursive: true, force: true });

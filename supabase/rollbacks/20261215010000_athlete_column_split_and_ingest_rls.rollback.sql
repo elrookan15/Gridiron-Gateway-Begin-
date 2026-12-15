@@ -16,6 +16,7 @@ DROP FUNCTION IF EXISTS public.fn_guard_contact_authorized();
 DROP FUNCTION IF EXISTS public.fn_guard_contact_authorized_insert();
 DROP FUNCTION IF EXISTS public.athlete_private_academics();
 DROP FUNCTION IF EXISTS public.users_own_contact();
+DROP FUNCTION IF EXISTS public.fn_revoke_contact_authorization(text);
 
 DO $$
 BEGIN
@@ -55,8 +56,46 @@ DO $$
 BEGIN
   IF to_regclass('public.program_directory') IS NOT NULL THEN
     EXECUTE 'DROP POLICY IF EXISTS program_directory_public_read ON public.program_directory';
+    EXECUTE $pol$
+      CREATE POLICY program_directory_public_read
+        ON public.program_directory
+        FOR SELECT
+        TO anon, authenticated
+        USING (true)
+    $pol$;
   END IF;
   IF to_regclass('public.coaching_staff') IS NOT NULL THEN
     EXECUTE 'DROP POLICY IF EXISTS coaching_staff_public_read ON public.coaching_staff';
+    EXECUTE $pol$
+      CREATE POLICY coaching_staff_public_read
+        ON public.coaching_staff
+        FOR SELECT
+        TO anon, authenticated
+        USING (true)
+    $pol$;
+  END IF;
+  IF to_regclass('public.athlete_profiles') IS NOT NULL THEN
+    EXECUTE 'DROP POLICY IF EXISTS athlete_profiles_self_update ON public.athlete_profiles';
+    EXECUTE 'DROP POLICY IF EXISTS athlete_profiles_public_read ON public.athlete_profiles';
+    EXECUTE $pol$
+      CREATE POLICY athlete_profiles_public_read
+        ON public.athlete_profiles
+        FOR SELECT
+        TO anon, authenticated
+        USING (true)
+    $pol$;
+    EXECUTE 'GRANT SELECT ON TABLE public.athlete_profiles TO anon, authenticated';
+  END IF;
+  IF to_regclass('public.college_coaches') IS NOT NULL THEN
+    EXECUTE 'GRANT SELECT ON TABLE public.college_coaches TO anon, authenticated';
+  END IF;
+  IF to_regclass('public.users') IS NOT NULL THEN
+    EXECUTE 'GRANT SELECT ON TABLE public.users TO anon, authenticated';
+  END IF;
+  IF to_regclass('public.program_directory') IS NOT NULL THEN
+    EXECUTE 'GRANT SELECT ON TABLE public.program_directory TO anon, authenticated';
+  END IF;
+  IF to_regclass('public.coaching_staff') IS NOT NULL THEN
+    EXECUTE 'GRANT SELECT ON TABLE public.coaching_staff TO anon, authenticated';
   END IF;
 END $$;

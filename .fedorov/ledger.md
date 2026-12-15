@@ -18,6 +18,7 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 | 2026-12-15 | athlete_profiles public read exposed academics; ingest tables lacked RLS gate | supabase-rls | security | Active |
 | 2026-12-15 | RLS migration aborted on the lean production shape before college_coaches protection | supabase-rls | security | Active |
 | 2026-12-15 | RLS gate pinned Postgres bins to 15-17 while CI installed 18 | supabase-rls | qa | Active |
+| 2026-12-15 | Consent depth bypass, surviving write grants, and unrestored rollback | supabase-rls | security | Active |
 
 ## Entries
 
@@ -204,4 +205,19 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Recurrence Count: 1
 - Status: Active
 - Audit: 2026-12-15, CI failure on PR #76. Do not merge and do not apply the migration live.
+
+## [2026-12-15] Consent depth bypass, surviving write grants, and unrestored rollback
+
+- Category: supabase-rls
+- Persona: security
+- File(s): `supabase/migrations/20261215010000_athlete_column_split_and_ingest_rls.sql`, `supabase/rollbacks/20261215010000_athlete_column_split_and_ingest_rls.rollback.sql`, `src/rlsPolicyTestSuite.ts`
+- Root Cause: `fn_guard_contact_authorized` allowed any nested trigger because it checked `pg_trigger_depth() < 2`. Table-level REVOKE left column INSERT, UPDATE, and REFERENCES grants. `users_select_authenticated` used `USING (true)` and granted `role` and `guardian_id`. Anon received `athlete_profiles.user_id`. Athlete self-update had no scoped UPDATE policy. Rollback dropped directory policies and did not restore SELECT grants. The executed gate used `auth.uid()` NULL, anon-only queries, and any non-zero exit as denial.
+- Patch: Consent and revocation set `gridiron.consent_write`. The table owner may change `contact_authorized` only at trigger depth 1. Column INSERT, UPDATE, and REFERENCES are revoked, then authenticated UPDATE is granted on scouting columns with a self policy. `user_id` is granted to authenticated only. Users reads are `id = auth.uid()`. Stray policies on the protected tables are dropped and rechecked. Rollback restores the read policies and SELECT grants. The suite sets `auth.uid()` from `request.jwt.claim.sub`, runs authenticated checks on both shapes, requires permission denied on anon denials, and reapplies the migration.
+- Red Test: On commit `2bbe037`, the composite fixture plus a nested `AFTER UPDATE` trigger flipped `contact_authorized` to true and exited 0. `has_column_privilege('authenticated', 'athlete_profiles', 'user_id', 'SELECT')` was `t`. `users_select_authenticated` qual was the constant true.
+- Green Test: Local `npm run test:rls-policy` on PostgreSQL 16 passed, including nested-trigger rejection, positive consent, athlete revocation, self-update, idempotent reapply, and rollback grant restore. `npx tsc --noEmit` exited 0.
+- Regression Guard: `test:rls-policy` executes those checks on the lean and composite fixtures.
+- Residual Risk: Live apply is unverified. `getAthleteProfileFull` selects `user_id`; an anonymous session cannot read that column after this migration. PostgreSQL 18 CI on the new head has not reported. Table owner can still disable the trigger.
+- Recurrence Count: 1
+- Status: Active
+- Audit: 2026-12-15, Jonathan NACHO round-3 RLS revision. Do not merge. Do not apply live.
 
