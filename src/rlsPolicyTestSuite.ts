@@ -412,6 +412,15 @@ CREATE POLICY users_any_role ON public.schools FOR SELECT TO authenticated
     WHERE users.id = auth.uid()
       AND users.role = ANY (ARRAY['HEAD_COACH'::user_role, 'COMPLIANCE_OFFICER'::user_role])
   ));
+CREATE POLICY users_join_role ON public.college_coaches AS RESTRICTIVE FOR SELECT TO authenticated
+  USING (EXISTS (
+    SELECT 1 FROM public.schools s
+    JOIN public.users u ON u.id = auth.uid()
+    WHERE s.school_id = college_coaches.school_id AND u.role = 'COMPLIANCE_OFFICER'::user_role
+  ));
+ALTER TABLE public.schools ADD COLUMN IF NOT EXISTS role_tier text;
+CREATE POLICY role_tier_hold ON public.schools FOR SELECT TO authenticated
+  USING (role_tier IS NULL OR role_tier = 'staff');
 INSERT INTO public.program_directory (id, institution_name, classification, data_source)
 VALUES ('prog-fixture', 'Fixture Program', 'fcs', 'cfbd_api');
 INSERT INTO public.coaching_staff (id, program_id, full_name, title, staff_page_url, source, is_active)
@@ -598,7 +607,7 @@ function executeShapes(): void {
     );
     check(
       "lean consent flip raises when no athlete row matches",
-      leanConsentMiss.status !== 0 && leanConsentMiss.output.includes("matched no athlete"),
+      leanConsentMiss.status !== 0 && leanConsentMiss.output.includes("matched 0 athlete"),
       leanConsentMiss.output.trim(),
     );
     const leanRevoke = runPsql(
@@ -830,6 +839,26 @@ function executeShapes(): void {
       aliasRewrite.output.includes("users_own_authorization") && !aliasRewrite.output.includes("u.role"),
       aliasRewrite.output.trim(),
     );
+    const joinRewrite = runPsql(
+      psql,
+      port,
+      "gg_rls_composite",
+      "SELECT coalesce(qual, '') FROM pg_policies WHERE tablename = 'college_coaches' AND policyname = 'users_join_role';",
+    );
+    check(
+      "composite rewrite covers a JOIN users role policy",
+      joinRewrite.output.includes("users_own_authorization") && !joinRewrite.output.includes("u.role"),
+      joinRewrite.output.trim(),
+    );
+    const roleTier = runPsql(
+      psql,
+      port,
+      "gg_rls_composite",
+      "SELECT coalesce(qual, '') FROM pg_policies WHERE tablename = 'schools' AND policyname = 'role_tier_hold';",
+    );
+    check("composite rewrite leaves a role_tier policy unchanged", roleTier.output.includes("role_tier") && !roleTier.output.includes("users_own_authorization"), roleTier.output.trim());
+    const appliedMarker = runPsql(psql, port, "gg_rls_composite", "SELECT applied FROM public.gridiron_rls_apply_state;");
+    check("composite apply marker is true only after rewrite", appliedMarker.output.trim() === "t", appliedMarker.output.trim());
     const anyRewrite = runPsql(
       psql,
       port,
@@ -1168,6 +1197,29 @@ function executeShapes(): void {
        ALTER TABLE public.athlete_profiles ADD COLUMN IF NOT EXISTS contact_authorized boolean NOT NULL DEFAULT false;`,
     );
     check("canonical schema applied", canonicalSchema.status === 0, canonicalSchema.output);
+    const canonicalBefore = runPsql(
+      psql,
+      port,
+      "gg_rls_canonical",
+      "SELECT string_agg(tablename || ':' || policyname, ',' ORDER BY tablename, policyname) FROM pg_policies WHERE schemaname = 'public';",
+    );
+    check("canonical policy inventory captured", canonicalBefore.status === 0 && canonicalBefore.output.includes("Schools directory is viewable by authenticated users"), canonicalBefore.output.trim());
+    const canonicalSeed = runPsql(
+      psql,
+      port,
+      "gg_rls_canonical",
+      `GRANT SELECT, UPDATE ON TABLE public.schools TO authenticated;
+       INSERT INTO auth.users (id) VALUES
+         ('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'),
+         ('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb');
+       INSERT INTO public.users (id, role, first_name, last_name, email)
+       VALUES
+         ('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'compliance_officer', 'Officer', 'Fixture', 'officer@example.invalid'),
+         ('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb', 'hs_athlete', 'Athlete', 'Fixture', 'athlete@example.invalid');
+       INSERT INTO public.schools (school_id, institution_name, tier)
+       VALUES ('cfbd-canonical', 'Canonical Program', 'FCS');`,
+    );
+    check("canonical runtime users seeded", canonicalSeed.status === 0, canonicalSeed.output);
     const canonicalMigration = runPsql(psql, port, "gg_rls_canonical", migration);
     check("canonical schema migration completes", canonicalMigration.status === 0, canonicalMigration.output);
     const canonicalLeft = runPsql(
@@ -1209,7 +1261,49 @@ function executeShapes(): void {
       canonicalSchools.output.includes("users_own_authorization") && canonicalSchools.output.includes("WHERE"),
       canonicalSchools.output.trim(),
     );
+    const officerRead = runPsql(
+      psql,
+      port,
+      "gg_rls_canonical",
+      `SELECT set_config('request.jwt.claim.sub', 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', false);
+       SET ROLE authenticated;
+       SELECT count(*) FROM public.schools;`,
+    );
+    check("canonical officer can read the schools directory after rewrite", officerRead.status === 0 && officerRead.output.trim().endsWith("1"), officerRead.output.trim());
+    const athleteSchoolsWrite = runPsql(
+      psql,
+      port,
+      "gg_rls_canonical",
+      `SELECT set_config('request.jwt.claim.sub', 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb', false);
+       SET ROLE authenticated;
+       UPDATE public.schools SET institution_name = 'Hijacked' WHERE school_id = 'cfbd-canonical';
+       SELECT institution_name FROM public.schools WHERE school_id = 'cfbd-canonical';`,
+    );
+    check(
+      "canonical athlete cannot update schools through the rewritten officer policy",
+      !athleteSchoolsWrite.output.includes("Hijacked"),
+      athleteSchoolsWrite.output.trim(),
+    );
     const canonicalRollback = runPsql(psql, port, "gg_rls_canonical", rollbackSql);
+    const canonicalAfter = runPsql(
+      psql,
+      port,
+      "gg_rls_canonical",
+      "SELECT string_agg(tablename || ':' || policyname, ',' ORDER BY tablename, policyname) FROM pg_policies WHERE schemaname = 'public';",
+    );
+    const viewable = runPsql(
+      psql,
+      port,
+      "gg_rls_canonical",
+      "SELECT count(*) FROM pg_policies WHERE tablename = 'schools' AND policyname = 'Schools directory is viewable by authenticated users';",
+    );
+    check(
+      "canonical rollback restores the full pre-apply policy inventory",
+      canonicalRollback.status === 0
+        && canonicalAfter.output.trim().split(",").sort().join(",") === canonicalBefore.output.trim().split(",").sort().join(",")
+        && viewable.output.trim() === "1",
+      `${canonicalRollback.output.trim()} before=${canonicalBefore.output.trim()} after=${canonicalAfter.output.trim()}`,
+    );
     const canonicalRestored = runPsql(
       psql,
       port,
@@ -1241,6 +1335,65 @@ function executeShapes(): void {
       "TO PUBLIC users.role rewrite aborts",
       publicApply.status !== 0 && publicApply.output.includes("TO PUBLIC"),
       publicApply.output.trim(),
+    );
+
+    const commaDb = runPsql(psql, port, "postgres", "CREATE DATABASE gg_rls_comma;");
+    check("comma-join database created", commaDb.status === 0, commaDb.output);
+    bootstrap(psql, port, "gg_rls_comma");
+    check("comma-join schema applied", runPsql(psql, port, "gg_rls_comma", COMPOSITE_DDL).status === 0);
+    const commaSeed = runPsql(
+      psql,
+      port,
+      "gg_rls_comma",
+      `CREATE POLICY users_comma_role ON public.college_coaches AS RESTRICTIVE FOR SELECT TO authenticated
+         USING (EXISTS (SELECT 1 FROM public.users, public.schools s WHERE users.id = auth.uid() AND users.role = 'COMPLIANCE_OFFICER'::user_role AND s.school_id = college_coaches.school_id));`,
+    );
+    check("comma-join users policy seeded", commaSeed.status === 0, commaSeed.output);
+    const commaApply = runPsql(psql, port, "gg_rls_comma", migration);
+    const commaApplied = runPsql(psql, port, "gg_rls_comma", "SELECT coalesce((SELECT applied::text FROM public.gridiron_rls_apply_state LIMIT 1), 'missing');");
+    check(
+      "comma-join users rewrite aborts and does not mark applied",
+      commaApply.status !== 0 && commaApplied.output.trim() !== "true" && commaApplied.output.trim() !== "t",
+      `${commaApply.output.trim()} applied=${commaApplied.output.trim()}`,
+    );
+
+    const aliasDb = runPsql(psql, port, "postgres", "CREATE DATABASE gg_rls_alias;");
+    check("non-role alias database created", aliasDb.status === 0, aliasDb.output);
+    bootstrap(psql, port, "gg_rls_alias");
+    check("non-role alias schema applied", runPsql(psql, port, "gg_rls_alias", COMPOSITE_DDL).status === 0);
+    const aliasSeed = runPsql(
+      psql,
+      port,
+      "gg_rls_alias",
+      `CREATE POLICY users_alias_email ON public.college_coaches AS RESTRICTIVE FOR SELECT TO authenticated
+         USING (EXISTS (SELECT 1 FROM public.users u WHERE u.id = auth.uid() AND u.email IS NOT NULL AND u.role = 'COMPLIANCE_OFFICER'::user_role));`,
+    );
+    check("non-role alias policy seeded", aliasSeed.status === 0, aliasSeed.output);
+    const aliasApply = runPsql(psql, port, "gg_rls_alias", migration);
+    check(
+      "rewrite aborts when an alias keeps a non-role column",
+      aliasApply.status !== 0 && aliasApply.output.includes("non-role"),
+      aliasApply.output.trim(),
+    );
+
+    const anonDb = runPsql(psql, port, "postgres", "CREATE DATABASE gg_rls_anon;");
+    check("anon-role database created", anonDb.status === 0, anonDb.output);
+    bootstrap(psql, port, "gg_rls_anon");
+    check("anon-role schema applied", runPsql(psql, port, "gg_rls_anon", COMPOSITE_DDL).status === 0);
+    const anonSeed = runPsql(
+      psql,
+      port,
+      "gg_rls_anon",
+      `CREATE POLICY users_anon_role ON public.college_coaches AS RESTRICTIVE FOR SELECT TO anon
+         USING (EXISTS (SELECT 1 FROM public.users WHERE users.id = auth.uid() AND users.role = 'COMPLIANCE_OFFICER'::user_role));`,
+    );
+    check("anon users.role policy seeded", anonSeed.status === 0, anonSeed.output);
+    const anonApply = runPsql(psql, port, "gg_rls_anon", migration);
+    const anonGrant = runPsql(psql, port, "gg_rls_anon", "SELECT has_function_privilege('anon', 'public.users_own_authorization()', 'EXECUTE');");
+    check(
+      "rewritten TO anon policy can execute users_own_authorization",
+      anonApply.status === 0 && anonGrant.output.trim() === "t",
+      `${anonApply.output.trim()} grant=${anonGrant.output.trim()}`,
     );
 
     const missingDb = runPsql(psql, port, "postgres", "CREATE DATABASE gg_rls_missing;");

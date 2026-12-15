@@ -139,10 +139,16 @@ BEGIN
       SELECT proname, definition
       FROM public.gridiron_rls_function_snapshot
     LOOP
-      IF snap.definition !~* '^[[:space:]]*CREATE([[:space:]]+OR[[:space:]]+REPLACE)?[[:space:]]+FUNCTION[[:space:]]' THEN
+      IF snap.definition !~* '^[[:space:]]*CREATE([[:space:]]+OR[[:space:]]+REPLACE)?[[:space:]]+FUNCTION[[:space:]]+([a-z_][a-z0-9_]*\.)?[a-z_][a-z0-9_]*[[:space:]]*\(' THEN
         RAISE EXCEPTION 'rollback refused a snapshot function definition that is not a function restore';
       END IF;
-      IF snap.definition ~* '(DROP[[:space:]]+TABLE|GRANT[[:space:]]|REVOKE[[:space:]]|ALTER[[:space:]]+TABLE)' THEN
+      IF position(snap.proname in snap.definition) = 0 THEN
+        RAISE EXCEPTION 'rollback refused a snapshot function definition that is not a function restore';
+      END IF;
+      IF snap.definition !~* 'LANGUAGE[[:space:]]+[a-z_]+' THEN
+        RAISE EXCEPTION 'rollback refused a snapshot function definition that is not a function restore';
+      END IF;
+      IF snap.definition ~* '\$[a-zA-Z0-9_]*\$[[:space:]]*;[[:space:]]*(DROP|CREATE|ALTER|GRANT|REVOKE|INSERT|UPDATE|DELETE|DO|COPY)[[:space:]]' THEN
         RAISE EXCEPTION 'rollback refused a snapshot function definition that is not a function restore';
       END IF;
       EXECUTE snap.definition;
@@ -233,6 +239,20 @@ BEGIN
       EXECUTE 'DROP FUNCTION IF EXISTS ' || fn;
     END IF;
   END LOOP;
+
+  IF EXISTS (
+    SELECT 1
+    FROM public.gridiron_rls_policy_snapshot saved
+    WHERE to_regclass('public.' || saved.tablename) IS NOT NULL
+      AND NOT EXISTS (
+        SELECT 1 FROM pg_policies live
+        WHERE live.schemaname = 'public'
+          AND live.tablename = saved.tablename
+          AND live.policyname = saved.policyname
+      )
+  ) THEN
+    RAISE EXCEPTION 'rollback did not restore the snapshotted policy inventory';
+  END IF;
 
   DROP TABLE IF EXISTS public.gridiron_rls_privilege_snapshot;
   DROP TABLE IF EXISTS public.gridiron_rls_policy_snapshot;

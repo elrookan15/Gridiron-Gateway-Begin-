@@ -23,6 +23,7 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 | 2026-12-15 | Athlete ranking self-edit, wiped users update, and invented rollback grants | supabase-rls | security | Active |
 | 2026-12-15 | users.role rewrite missed deparsed policies and rollback was not an inverse | supabase-rls | security | Active |
 | 2026-12-15 | users.role rewrite missed canonical shapes and rollback left dependent policies | supabase-rls | security | Active |
+| 2026-12-15 | Rollback restored a policy subset and rewrite left JOIN users policies | supabase-rls | security | Active |
 
 ## Entries
 
@@ -283,4 +284,19 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Recurrence Count: 1
 - Status: Active
 - Audit: 2026-12-15, Jonathan, NACHO round-7. Do not merge. Do not apply live.
+
+## [2026-12-15] Rollback restored a policy subset and rewrite left JOIN users policies
+
+- Category: supabase-rls
+- Persona: security
+- File(s): `supabase/migrations/20261215010000_athlete_column_split_and_ingest_rls.sql`, `supabase/rollbacks/20261215010000_athlete_column_split_and_ingest_rls.rollback.sql`, `src/rlsPolicyTestSuite.ts`
+- Root Cause: Rollback dropped every policy on the snapshot tables and restored only the snapshot subset, so canonical `viewable` policies were not restored. The `.role` match captured `role_tier`. JOIN and comma-join `users` references could remain while `applied` became true. A rewritten policy granted `TO anon` could not execute `users_own_authorization`. Privilege snapshot keys omitted `grantor`. Snapshot `EXECUTE` used a blacklist. Consent flip and revoke referenced missing athlete id columns. The gate did not assert the full pre-apply policy inventory.
+- Patch: Snapshot every public policy. Rollback drops current policies on the five hardened tables and every snapshotted table, restores the snapshot, and raises if a snapshotted policy name is missing. Role matches use a word boundary so `role_tier` stays. Rewrite covers `FROM` and `JOIN` user aliases and aborts comma-joins and leftover non-role alias columns. Rewritten policies grant `EXECUTE` on `users_own_authorization` to the roles they name. Privilege snapshot primary key includes `grantor`. Function restore requires `CREATE FUNCTION`. Consent flip and revoke use `EXECUTE` and require exactly one athlete match. The gate compares the canonical inventory before apply and after rollback, and evaluates officer school read and athlete school write denial.
+- Red Test: The round-8 suite on `6768e77` was not the failing run. After the first patch, `npm run test:rls-policy` failed 10 checks: lean and composite consent flip and revoke referenced missing `user_id` or `athlete_id`, lean rollback could not drop `athlete_self_update_allowed`, and canonical rollback left migration policies `coaching_staff_public_read`, `college_coaches_public_read`, and `program_directory_public_read`.
+- Green Test: `npx tsc --noEmit` exited 0. `npm run test:rls-policy` and `npm run test:pre-commit` passed on PostgreSQL 16, including JOIN rewrite, `role_tier` preservation, comma-join abort without `applied`, non-role alias abort, `TO anon` execute, consent flip and revoke raises, canonical officer read, athlete school write denial, and full canonical policy inventory restore.
+- Regression Guard: `test:rls-policy`.
+- Residual Risk: Dual-grantor privilege rows, a mixed-alias fixture, and a malicious snapshot `EXECUTE` fixture were not added. Live apply, live rollback, and PostgreSQL 18 CI on this revision are UNVERIFIED. MERGE NO. APPLY NO.
+- Recurrence Count: 1
+- Status: Active
+- Audit: 2026-12-15, Jonathan, NACHO round-8. Do not merge. Do not apply live.
 
