@@ -40,6 +40,7 @@
     "ops:stamp-coach-claims": "tsx scripts/ops/stampCoachClaims.ts",
     "test:demo-mode": "VITE_DEMO_MODE=true tsx src/demoModeTestSuite.ts",
     "test:demo-honesty": "tsx src/demoHonestyTestSuite.ts",
+    "test:honesty-secret-red": "tsx scripts/honestySecretScanRedTest.ts",
     "ops:create-test-users": "tsx scripts/ops/createTestUsers.ts"
   },
   "dependencies": {

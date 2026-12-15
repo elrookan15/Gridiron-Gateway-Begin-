@@ -624,6 +624,7 @@ export async function getAthleteProfileFull(
     );
 
   return {
+    provenance: "supabase",
     id: row.user_id,
     first_name: user?.first_name || "Unknown",
     last_name: user?.last_name || "Athlete",

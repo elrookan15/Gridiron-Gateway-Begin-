@@ -37,16 +37,30 @@ function stringLiterals(source: string): string[] {
   return [...source.matchAll(/(['"`])((?:\\.|(?!\1).)*)\1/g)].map((match) => decodeEscapes(match[2] ?? ""));
 }
 
-function joinedLiteralWindows(literals: string[]): string[] {
-  const windows: string[] = [];
-  for (let start = 0; start < literals.length; start += 1) {
-    let joined = "";
-    for (let end = start; end < Math.min(literals.length, start + 12); end += 1) {
-      joined += literals[end];
-      windows.push(joined);
-    }
+function joinedLiterals(literals: string[]): string {
+  return literals.join("");
+}
+
+function commentBodies(source: string): string[] {
+  const bodies: string[] = [];
+  for (const match of source.matchAll(/\/\*([\s\S]*?)\*\//g)) {
+    bodies.push(decodeEscapes(match[1] ?? "").trim());
   }
-  return windows;
+  for (const match of source.matchAll(/(^|[^:])\/\/(.*)$/gm)) {
+    bodies.push(decodeEscapes(match[2] ?? "").trim());
+  }
+  return bodies;
+}
+
+function hexStrings(source: string): string[] {
+  const decoded: string[] = [];
+  for (const match of source.matchAll(/(?:0x)?([0-9a-fA-F]{8,})/g)) {
+    const hex = match[1] ?? "";
+    if (hex.length % 2 !== 0) continue;
+    const text = Buffer.from(hex, "hex").toString("utf8");
+    if (text.length > 0 && !text.includes("\uFFFD")) decoded.push(text);
+  }
+  return decoded;
 }
 
 function charCodeStrings(source: string): string[] {
@@ -72,12 +86,18 @@ function charCodeStrings(source: string): string[] {
 
 function base64Strings(source: string): string[] {
   const decoded: string[] = [];
-  for (const match of source.matchAll(/[A-Za-z0-9+/]{8,}={0,2}/g)) {
-    try {
-      const text = Buffer.from(match[0], "base64").toString("utf8");
-      if (text.length > 0 && !text.includes("\uFFFD")) decoded.push(text);
-    } catch {
-      // Ignore tokens that are not valid base64.
+  const patterns: Array<{ re: RegExp; encoding: BufferEncoding }> = [
+    { re: /[A-Za-z0-9+/]{8,}={0,2}/g, encoding: "base64" },
+    { re: /[A-Za-z0-9_-]{8,}={0,2}/g, encoding: "base64url" },
+  ];
+  for (const pattern of patterns) {
+    for (const match of source.matchAll(pattern.re)) {
+      try {
+        const text = Buffer.from(match[0], pattern.encoding).toString("utf8");
+        if (text.length > 0 && !text.includes("\uFFFD")) decoded.push(text);
+      } catch {
+        // Ignore tokens that are not valid base64 or base64url.
+      }
     }
   }
   return decoded;
@@ -85,16 +105,29 @@ function base64Strings(source: string): string[] {
 
 function secretHaystack(bytes: Buffer): string {
   const raw = bytes.toString("utf8");
-  const decoded = decodeEscapes(stripComments(raw));
-  const literals = stringLiterals(decoded);
+  const comments = commentBodies(raw);
+  const withoutComments = decodeEscapes(stripComments(raw));
+  const withComments = decodeEscapes(raw);
+  const literals = stringLiterals(withoutComments);
+  const commentJoin = comments.join("");
   return [
     raw,
-    decoded,
-    decoded.split("").reverse().join(""),
-    ...joinedLiteralWindows(literals),
-    ...charCodeStrings(decoded),
+    withoutComments,
+    withComments,
+    withoutComments.split("").reverse().join(""),
+    joinedLiterals(literals),
+    commentJoin,
+    comments.join("\n"),
+    `${joinedLiterals(literals)}${commentJoin}`,
+    ...comments,
+    ...charCodeStrings(withoutComments),
+    ...charCodeStrings(withComments),
     ...base64Strings(raw),
-    ...base64Strings(decoded),
+    ...base64Strings(withoutComments),
+    ...base64Strings(commentJoin),
+    ...hexStrings(raw),
+    ...hexStrings(withoutComments),
+    ...hexStrings(commentJoin),
   ].join("\n");
 }
 
@@ -227,12 +260,20 @@ check(
 );
 
 const operatorSecret = operatorRetiredSecret();
-if (process.env.HONESTY_REQUIRE_SECRET_SCAN === "1") {
+const requireSecretScan = process.env.HONESTY_REQUIRE_SECRET_SCAN === "1";
+const requireDist = process.env.HONESTY_REQUIRE_DIST === "1";
+console.log(
+  "Secret scan limit: does not execute source, does not decrypt ciphertext, and does not follow network fetches. It does scan raw bytes, joined literals with no fragment cap, comment bodies, hex, base64, and base64url.",
+);
+if (requireSecretScan || requireDist) {
   check("operator retired secret is supplied for the byte scan", operatorSecret !== null);
 }
 
-const passwordHits: string[] = [];
-if (operatorSecret) {
+if (!operatorSecret) {
+  console.log("[SKIP] tracked secret scan did not run: HONESTY_RETIRED_SECRET unset");
+  console.log("[SKIP] dist secret scan did not run: HONESTY_RETIRED_SECRET unset");
+} else {
+  const passwordHits: string[] = [];
   for (const file of tracked) {
     const abs = path.join(root, file);
     if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
@@ -246,27 +287,34 @@ if (operatorSecret) {
       passwordHits.push(path.basename(extra));
     }
   }
-}
-check(
-  "tracked files do not contain the operator-supplied retired coach password",
-  passwordHits.length === 0,
-  passwordHits.join(", "),
-);
+  check(
+    "tracked files do not contain the operator-supplied retired coach password",
+    passwordHits.length === 0,
+    passwordHits.join(", "),
+  );
 
-const distRoot = path.join(root, "dist");
-const distFiles: string[] = [];
-walkFiles(distRoot, distFiles);
-if (process.env.HONESTY_REQUIRE_DIST === "1") {
-  check("built dist is present for the secret scan", distFiles.length > 0);
+  const distRoot = path.join(root, "dist");
+  const distFiles: string[] = [];
+  walkFiles(distRoot, distFiles);
+  if (requireDist) {
+    check("built dist is present for the secret scan", distFiles.length > 0);
+  }
+  if (distFiles.length === 0) {
+    console.log("[SKIP] dist secret scan did not run: dist is absent");
+    if (requireDist) {
+      check("built dist was scanned for the retired coach password", false, "dist absent");
+    }
+  } else {
+    const distHits = distFiles.filter((abs) =>
+      bufferContainsOperatorSecret(fs.readFileSync(abs), operatorSecret),
+    );
+    check(
+      "built dist does not contain the retired coach password",
+      distHits.length === 0,
+      distHits.map((abs) => path.relative(root, abs)).join(", "),
+    );
+  }
 }
-const distHits = operatorSecret
-  ? distFiles.filter((abs) => bufferContainsOperatorSecret(fs.readFileSync(abs), operatorSecret))
-  : [];
-check(
-  "built dist does not contain the retired coach password",
-  distHits.length === 0,
-  distHits.map((abs) => path.relative(root, abs)).join(", "),
-);
 
 const mountedFixtureSurfaces = [
   "src/components/AthleteDossier.tsx",
@@ -318,9 +366,11 @@ check("profile print footer is fixture-labeled", profileCard.includes("FIXTURE R
 check("profile film copy is fixture-labeled", !profileCard.includes("Official game film verified") && !profileCard.includes("Open Official Hudl Player"));
 
 const profileModal = read("src/components/AthleteProfileModal.tsx");
+const schoolsApi = read("src/services/schoolsApi.ts");
 check(
-  "athlete profile modal labels fixture data only in demo mode",
-  profileModal.includes("isDemoMode") &&
+  "athlete profile modal labels fixture data from row provenance",
+  profileModal.includes('profile?.provenance === "fixture"') &&
+    !profileModal.includes("isDemoMode") &&
     profileModal.includes('fixtureView ? <FixtureHonestyBanner surface="athlete profile modal" /> : null') &&
     profileModal.includes('fixtureView ? "Fixture Media" : "Athlete Media"') &&
     profileModal.includes('fixtureView ? "No fixture offers reported yet." : "No offers reported yet."') &&
@@ -328,6 +378,10 @@ check(
     !profileModal.includes("Verified Media") &&
     !profileModal.includes("Syncing verified profile") &&
     !profileModal.includes("No verified offers"),
+);
+check(
+  "athlete profile fetch marks Supabase rows as supabase provenance",
+  schoolsApi.includes('provenance: "supabase"') && schoolsApi.includes('.from("athlete_profiles")'),
 );
 
 const roleSelector = read("src/components/MultiTenantRoleSelector.tsx");
@@ -337,7 +391,14 @@ check(
 );
 
 const roundBlock = read("src/components/RoundBlockTradeEscrowModule.tsx");
-check("RoundBlock fixture escrow is labeled", roundBlock.includes("FixtureHonestyBanner"));
+check(
+  "RoundBlock fixture escrow labels local toasts and does not claim an on-chain signature",
+  roundBlock.includes("FixtureHonestyBanner") &&
+    roundBlock.includes("Fixture simulation:") &&
+    !roundBlock.includes("accept_trade signed on-chain") &&
+    !roundBlock.includes("via CPI") &&
+    !roundBlock.includes("Instruction Executed"),
+);
 
 const social = read("src/components/SocialMediaShowcase.tsx");
 check("social hub does not badge posts as Verified Scout Visible", !social.includes("Verified Scout Visible"));

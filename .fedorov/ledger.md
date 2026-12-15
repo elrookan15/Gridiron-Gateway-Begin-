@@ -17,6 +17,7 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 | 2026-12-15 | Retired host references removed; deploy target TBD | other | devops | Active |
 | 2026-12-15 | SPA test-coach secrets + unlabeled fixture surfaces | security / ui-design-system | frontend | Active |
 | 2026-12-15 | Crackable honesty digest and unconditional fixture labels | security / ui-design-system | frontend | Active |
+| 2026-12-15 | CI honesty secret scan never ran | security | frontend | Active |
 
 ## Entries
 
@@ -201,3 +202,18 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Recurrence Count: 1
 - Status: Active
 - Audit: 2026-12-15, Jonathan, round-3 honesty fixes. Do not merge.
+
+## [2026-12-15] CI honesty secret scan never ran
+
+- Category: security
+- Persona: frontend
+- File(s): `.github/workflows/ci.yml`, `src/demoHonestyTestSuite.ts`, `scripts/honestySecretScanRedTest.ts`, `src/components/AthleteProfileModal.tsx`, `src/services/schoolsApi.ts`, `src/types.ts`, `src/components/RoundBlockTradeEscrowModule.tsx`
+- Root Cause: CI never supplied `HONESTY_RETIRED_SECRET` or `HONESTY_REQUIRE_SECRET_SCAN=1`. With the secret unset, tracked hits stayed empty and `distHits` was hardcoded to `[]`, so both secret checks passed without scanning. The modal labeled rows from `isDemoMode()` while `getAthleteProfileFull` always reads Supabase. Literal joins stopped at 12 fragments, and comment, hex, and base64url reconstructions were not joined.
+- Patch: CI references `secrets.HONESTY_RETIRED_SECRET` and requires the scan. A missing secret fails closed. An unset local scan prints SKIP instead of PASS. The modal labels from `AthleteFullProfile.provenance`. RoundBlock toasts say the action stayed local. The scan joins every literal, comment body, hex token, and base64url token.
+- Red Test: `HONESTY_REQUIRE_SECRET_SCAN=1` without the secret failed. `npm run test:honesty-secret-red` without the secret failed. With the history-recovered retired value, raw, 13-literal, base64url, hex, and comment-fragment fixtures each made the suite exit non-zero.
+- Green Test: With that value, `HONESTY_REQUIRE_SECRET_SCAN=1 npm run test:demo-honesty` exited 0. Unset local `npm run test:demo-honesty` exited 0 and printed SKIP for both secret scans. `npx tsc --noEmit` exited 0.
+- Regression Guard: CI runs the required scan, the red test, and the post-build dist scan.
+- Residual Risk: Whether the GitHub Actions secret is configured is unverified; `gh secret list` failed. Hosted password rotation is unverified. The scan does not execute source, decrypt ciphertext, or follow network fetches.
+- Recurrence Count: 1
+- Status: Active
+- Audit: 2026-12-15, Jonathan, NACHO round-3 review. Do not merge.

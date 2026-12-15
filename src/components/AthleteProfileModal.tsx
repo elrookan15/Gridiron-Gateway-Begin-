@@ -5,7 +5,6 @@ import {
 } from "../services/schoolsApi";
 import { Loader2, X } from "lucide-react";
 import { FixtureHonestyBanner } from "./FixtureHonestyBanner";
-import { isDemoMode } from "../lib/demoMode";
 
 interface AthleteProfileModalProps {
   isOpen: boolean;
@@ -143,7 +142,7 @@ export const AthleteProfileModal: React.FC<AthleteProfileModalProps> = ({
 
   if (!isOpen) return null;
 
-  const fixtureView = isDemoMode();
+  const fixtureView = profile?.provenance === "fixture";
 
   const displayName = loading
     ? "Loading…"
