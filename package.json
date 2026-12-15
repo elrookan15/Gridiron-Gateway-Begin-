@@ -26,6 +26,7 @@
     "test:ncaa-clearance": "tsx src/ncaaClearanceTestSuite.ts",
     "test:stripe-webhook": "tsx src/stripeWebhookSecretTestSuite.ts",
     "test:schema-sql": "tsx src/schemaSqlIntegrityTestSuite.ts",
+    "test:no-host-pin": "tsx src/noHostPinTestSuite.ts",
     "test:pre-commit": "tsx scripts/runAllPreCommitChecks.ts",
     "test:federov-kernel": "tsx scripts/federov/runFederovKernelTests.ts",
     "federov:issue-plan": "tsx scripts/federov/ciIssuePlanComment.ts",

@@ -819,6 +819,8 @@ RLS enabled on core tables. Typical policies: authenticated read of directories;
 
 ## 8. APIs, webhooks & edge functions
 
+Deployment target is **TBD** (Cloud Run or Firebase Hosting; Jonathan deciding). This repo does not select a host. Local production remains `npm run build` and `npm start`.
+
 Protected Express routes require `Authorization: Bearer <API_ACCESS_TOKEN>` when configured (**required in production**). Webhooks use shared secrets, not the Bearer token.
 
 | Endpoint | Method | Auth | Description |

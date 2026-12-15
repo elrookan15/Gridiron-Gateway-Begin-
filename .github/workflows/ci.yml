@@ -69,5 +69,8 @@ jobs:
       - name: schema.sql Schools DDL Integrity Gate
         run: npm run test:schema-sql
 
+      - name: No Retired Host Pin Gate
+        run: npm run test:no-host-pin
+
       - name: Production Bundle Verification
         run: npm run build
