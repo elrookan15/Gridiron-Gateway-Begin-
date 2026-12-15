@@ -1,6 +1,7 @@
 import React, { useCallback, useState } from "react";
 import { VerifiedLaserCombineEntry } from "../types";
 import { Zap, ShieldCheck, RefreshCw } from "lucide-react";
+import { FixtureHonestyBanner } from "./FixtureHonestyBanner";
 
 const SEED_ENTRIES: VerifiedLaserCombineEntry[] = [
   {
@@ -98,6 +99,7 @@ export const CombineLaserApiModule: React.FC = () => {
 
   return (
     <div className="max-w-7xl mx-auto px-4 py-8 text-white space-y-8">
+      <FixtureHonestyBanner surface="Combine laser hub" />
       <div className="bg-gradient-to-br from-slate-900 via-slate-900 to-cyan-950/60 border border-slate-800 rounded-3xl p-6 sm:p-8 shadow-2xl space-y-4">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-6">
           <div>

@@ -99,8 +99,8 @@ export const AthleteProfileCard: React.FC<AthleteProfileCardProps> = ({
       title: "NCAA Eligibility Registration",
       category: "Compliance",
       isComplete: Boolean(profile.ncaaEligibilityId && profile.ncaaEligibilityId.trim().length >= 4),
-      description: "Official 10-digit NCAA ID required for Official Visits & National Letter of Intent",
-      impactLabel: "+20% Official Qualifier Status",
+      description: "Fixture milestone: NCAA ID field shown for local review. Not an official eligibility record.",
+      impactLabel: "Fixture qualifier status, not an official NCAA mark",
       valueDisplay: profile.ncaaEligibilityId ? `ID #${profile.ncaaEligibilityId}` : "Missing NCAA ID",
       actionText: profile.ncaaEligibilityId ? "Update ID" : "Add NCAA ID",
       onAction: () => onEditProfile(),
@@ -110,7 +110,7 @@ export const AthleteProfileCard: React.FC<AthleteProfileCardProps> = ({
       title: "Highlight Reel Upload",
       category: "Media",
       isComplete: Boolean((profile.hudlUrl && profile.hudlUrl.trim().length > 5) || (profile.youtubeFilmUrl && profile.youtubeFilmUrl.trim().length > 5)),
-      description: "Verified game film link (Hudl / YouTube) for collegiate coaching staff evaluation",
+      description: "Fixture game film link (Hudl / YouTube) for local review, not staff evaluation",
       impactLabel: "+25% Coach Evaluation Views",
       valueDisplay: profile.hudlUrl ? "Hudl Reel Attached" : profile.youtubeFilmUrl ? "YouTube Reel Attached" : "No Film Uploaded",
       actionText: (profile.hudlUrl || profile.youtubeFilmUrl) ? "Update Film Link" : "Upload Game Film Link",
@@ -143,7 +143,7 @@ export const AthleteProfileCard: React.FC<AthleteProfileCardProps> = ({
       title: "Target Schools & Offer Log",
       category: "Athletic",
       isComplete: Boolean(profile.topTargetSchools && profile.topTargetSchools.length > 0),
-      description: "Collegiate interest targets list and verified scholarship offers pipeline",
+      description: "Fixture target schools and sample offer pipeline, not verified scholarship offers",
       impactLabel: "+10% Radar Matching",
       valueDisplay: `${profile.topTargetSchools?.length || 0} Target Schools | ${profile.offers?.length || 0} Offers`,
       actionText: "Manage Targets & Offers",
@@ -355,7 +355,7 @@ export const AthleteProfileCard: React.FC<AthleteProfileCardProps> = ({
                 <Target className="w-3 h-3 text-lime-400" /> Recruiting Readiness Radar
               </span>
               <span className="text-xs text-slate-400 font-bold">
-                {completedMilestonesCount} of {totalMilestonesCount} Milestones Verified
+                {completedMilestonesCount} of {totalMilestonesCount} fixture milestones marked complete
               </span>
             </div>
             <h2 className="text-xl font-extrabold text-white flex items-center gap-2">
@@ -787,7 +787,7 @@ export const AthleteProfileCard: React.FC<AthleteProfileCardProps> = ({
               </div>
               <p className="text-sm font-bold text-white mb-1">Hudl Game Highlight Reel</p>
               <p className="text-xs text-slate-400 mb-4 max-w-md">
-                Official game film verified by High School coaching staff. Click below to launch full screen player.
+                Fixture film link for local review. Not verified game film.
               </p>
               <a
                 href={profile.hudlUrl}
@@ -795,7 +795,7 @@ export const AthleteProfileCard: React.FC<AthleteProfileCardProps> = ({
                 rel="noreferrer"
                 className="px-5 py-2.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-black text-xs transition-all flex items-center gap-2"
               >
-                Open Official Hudl Player <ExternalLink className="w-4 h-4" />
+                Open fixture Hudl link <ExternalLink className="w-4 h-4" />
               </a>
             </div>
           </div>
@@ -818,7 +818,7 @@ export const AthleteProfileCard: React.FC<AthleteProfileCardProps> = ({
               GRIDIRON GATEWAY
             </span>
             <span className="text-xs text-slate-500 font-bold uppercase tracking-wider">
-              OFFICIAL NCAA RECRUIT DOSSIER
+              FIXTURE RECRUIT DOSSIER
             </span>
           </div>
           <h1 className="text-3xl font-black text-slate-900 tracking-tight">

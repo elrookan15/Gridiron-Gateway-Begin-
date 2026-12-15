@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { BioScanTelemetry } from "../types";
 import { Activity, Zap, ShieldCheck, Heart, RefreshCw, Smartphone, Radio } from "lucide-react";
+import { FixtureHonestyBanner } from "./FixtureHonestyBanner";
 
 const MOCK_TELEMETRY: BioScanTelemetry[] = [
   {
@@ -81,6 +82,7 @@ export const BioScanTelemetryModule: React.FC = () => {
 
   return (
     <div className="max-w-7xl mx-auto px-4 py-8 text-white space-y-8">
+      <FixtureHonestyBanner surface="BioScan telemetry" />
       {/* HEADER BANNER */}
       <div className="bg-gradient-to-br from-slate-900 via-slate-900 to-teal-950/60 border-2 border-teal-500/40 rounded-3xl p-6 sm:p-8 shadow-2xl space-y-4">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-6">

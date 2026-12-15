@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { SchemeFitScoutAlert } from "../types";
 import { Bot, UserCheck, ChevronRight } from "lucide-react";
+import { FixtureHonestyBanner } from "./FixtureHonestyBanner";
 
 const SCHEMES: SchemeFitScoutAlert["matchedScheme"][] = [
   "Air Raid",
@@ -77,6 +78,7 @@ export const AutonomousScoutingAgent: React.FC = () => {
 
   return (
     <div className="max-w-7xl mx-auto px-4 py-8 space-y-6">
+      <FixtureHonestyBanner surface="Autonomous scouting agent" />
       <div className="bg-slate-900 border border-slate-800 rounded-lg p-6 shadow-2xl space-y-6">
         <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 pb-4 border-b border-slate-800">
           <div>

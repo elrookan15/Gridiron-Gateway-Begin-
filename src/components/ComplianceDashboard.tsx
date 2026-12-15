@@ -12,6 +12,7 @@ import { COMPLIANCE_AUDIT_LEDGER, getCurrentNcaaPeriod } from "../complianceEngi
 import { isSupabaseConfigured, supabase } from "../lib/supabaseClient";
 import { isDemoMode } from "../lib/demoMode";
 import { DEMO_COMPLIANCE_LOGS } from "../data/demoFixtures";
+import { FixtureHonestyBanner } from "./FixtureHonestyBanner";
 import type { ClearanceStatus, ComplianceAuditLog, NcaaRecruitingPeriod } from "../types";
 
 interface CommunicationAuditRow {
@@ -139,6 +140,8 @@ export const ComplianceDashboard: React.FC = () => {
   }, [auditLogs, query]);
 
   return (
+    <div className="space-y-4">
+      {isDemoMode() ? <FixtureHonestyBanner surface="Compliance dashboard" /> : null}
     <div className="bg-slate-900 border border-slate-800 rounded-2xl shadow-xl overflow-hidden flex flex-col md:flex-row h-full min-h-[600px]">
       <div className="md:w-80 bg-slate-950 p-6 border-b md:border-b-0 md:border-r border-slate-800 flex flex-col gap-6">
         <div>
@@ -250,6 +253,7 @@ export const ComplianceDashboard: React.FC = () => {
           )}
         </div>
       </div>
+    </div>
     </div>
   );
 };

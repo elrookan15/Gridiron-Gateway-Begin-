@@ -155,5 +155,19 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Green Test: `npm run test:demo-honesty` passed after the patch.
 - Regression Guard: `test:demo-honesty` in CI and pre-commit.
 - Residual Risk: Gateway Hub dossier copy and coach-board demo labels were not rewritten in this slice. Hosted Auth still may contain old coach users until an operator rotates them. UNVERIFIED.
+- Recurrence Count: 2
+- Status: Active
+
+## [2026-12-15] Repo-wide password dump and unlabeled dossier export
+
+- Category: security / ui-design-system
+- Persona: frontend
+- File(s): `gridiron_latest_code.txt`, `src/demoHonestyTestSuite.ts`, dossier and fixture surfaces
+- Root Cause: PR 74 removed AuthManager secrets but left the password in the tracked source dump, and the honesty gate only read a fixed file list. Hub copy/print and the standalone dossier still said Verified/Official.
+- Patch: Delete the dump, ignore it, grep every tracked file for the retired password, label reachable fixture surfaces, and rewrite dossier export/print copy as fixture data.
+- Red Test: `npx tsx src/demoHonestyTestSuite.ts` failed 22 checks, including the tracked dump and unlabeled dossier.
+- Green Test: `npx tsx src/demoHonestyTestSuite.ts` passed after dossier, social, endorsement, timeline, and hub print labels; `npx tsc --noEmit` and `npm run test:pre-commit` exited 0.
+- Regression Guard: demo honesty suite scans `git ls-files` and the mounted fixture surfaces.
+- Residual Risk: The password remains in git history. Rotation and deletion of hosted coach accounts are Jonathan-side and UNVERIFIED. History rewrite was not performed.
 - Recurrence Count: 1
 - Status: Active

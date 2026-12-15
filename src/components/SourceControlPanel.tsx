@@ -24,6 +24,7 @@ import {
   DollarSign,
   Activity,
 } from "lucide-react";
+import { FixtureHonestyBanner } from "./FixtureHonestyBanner";
 
 export interface CommitEntry {
   hash: string;
@@ -267,6 +268,7 @@ export const SourceControlPanel: React.FC = () => {
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-8 text-white">
+      <FixtureHonestyBanner surface="Source control panel" />
       {/* Header Banner */}
       <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 sm:p-8 relative overflow-hidden shadow-2xl">
         <div className="absolute -right-12 -top-12 w-64 h-64 bg-emerald-500/10 rounded-full blur-3xl pointer-events-none" />

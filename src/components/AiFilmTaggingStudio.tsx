@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { FilmBreakdownSession, FilmTagItem } from "../types";
 import { Film, Video, Sparkles, Filter, Play, ShieldCheck, CheckCircle2, Search, Download, Scissors } from "lucide-react";
+import { FixtureHonestyBanner } from "./FixtureHonestyBanner";
 
 const MOCK_FILM_SESSIONS: FilmBreakdownSession[] = [
   {
@@ -94,6 +95,7 @@ export const AiFilmTaggingStudio: React.FC = () => {
 
   return (
     <div className="max-w-7xl mx-auto px-4 py-8 text-white space-y-8">
+      <FixtureHonestyBanner surface="AI film tagging studio" />
       {/* HEADER BANNER */}
       <div className="bg-gradient-to-br from-slate-900 via-slate-900 to-indigo-950/60 border-2 border-indigo-500/40 rounded-3xl p-6 sm:p-8 shadow-2xl space-y-4">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-6">

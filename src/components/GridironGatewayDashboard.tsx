@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { fetchSchools, fetchCoaches } from "../services/schoolsApi";
 import { isSupabaseConfigured } from "../lib/supabaseClient";
 import { isDemoMode } from "../lib/demoMode";
+import { FixtureHonestyBanner } from "./FixtureHonestyBanner";
 import {
   mapDatabaseSchoolToGatewayCard,
   type GatewaySchoolCard,
@@ -590,7 +591,7 @@ export const GridironGatewayDashboard: React.FC = () => {
   const handleCopyScoutPackage = () => {
     const text = `
 ==================================================
-GRIDIRON GATEWAY VERIFIED SCOUT DOSSIER
+FIXTURE SCOUT PACKAGE — local sample dossier, not a verified record
 ==================================================
 ATHLETE: ${MOCK_ATHLETE_DOSSIER.fullName} (${MOCK_ATHLETE_DOSSIER.position})
 CLASS: ${MOCK_ATHLETE_DOSSIER.gradClass} | RATING: ${MOCK_ATHLETE_DOSSIER.starRating}-Star
@@ -601,7 +602,7 @@ PHYSICAL SPECS:
 • Height: ${MOCK_ATHLETE_DOSSIER.heightFeet}'${MOCK_ATHLETE_DOSSIER.heightInches}" | Weight: ${MOCK_ATHLETE_DOSSIER.weightLbs} lbs
 • Arm Length: ${MOCK_ATHLETE_DOSSIER.armLengthInches}" | Hand Size: ${MOCK_ATHLETE_DOSSIER.handSizeInches}"
 
-VERIFIED COMBINE METRICS:
+FIXTURE COMBINE METRICS:
 • 40-Yard Dash: ${MOCK_ATHLETE_DOSSIER.fortyTime}s (${MOCK_ATHLETE_DOSSIER.fortyTimingType})
 • Shuttle: ${MOCK_ATHLETE_DOSSIER.shuttleTime}s | Vertical: ${MOCK_ATHLETE_DOSSIER.verticalJump}"
 • Bench Press: ${MOCK_ATHLETE_DOSSIER.benchPress} lbs | Squat Max: ${MOCK_ATHLETE_DOSSIER.squatMax} lbs
@@ -614,7 +615,7 @@ FILM & SOCIAL:
 • HUDL: ${MOCK_ATHLETE_DOSSIER.hudlUrl}
 • Twitter: ${MOCK_ATHLETE_DOSSIER.twitterHandle}
 
-GRIDIRON VERIFIED RECORD # ${MOCK_ATHLETE_DOSSIER.id}
+FIXTURE RECORD # ${MOCK_ATHLETE_DOSSIER.id}
 ==================================================
 `.trim();
 
@@ -748,7 +749,7 @@ GRIDIRON VERIFIED RECORD # ${MOCK_ATHLETE_DOSSIER.id}
                 </span>
               </div>
               <p className="text-[10px] text-slate-400 font-medium hidden sm:block">
-                Collegiate Scouting, Verified Athlete Dossier & NIL Command Center
+                Collegiate Scouting, Fixture Athlete Dossier & NIL Command Center
               </p>
             </div>
           </div>
@@ -969,7 +970,9 @@ GRIDIRON VERIFIED RECORD # ${MOCK_ATHLETE_DOSSIER.id}
                     </h1>
                   </div>
                   <p className="text-xs text-slate-400 max-w-2xl">
-                    Live Supabase production schools. Recruiting contacts stay null until Sidearm/CSV verification — Contact not verified.
+                    {isDemoMode()
+                      ? "FIXTURE DATA — demo program directory. Not live Supabase schools. Contacts stay unverified."
+                      : "Live Supabase production schools. Recruiting contacts stay null until Sidearm/CSV verification — Contact not verified."}
                   </p>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
@@ -1152,12 +1155,13 @@ GRIDIRON VERIFIED RECORD # ${MOCK_ATHLETE_DOSSIER.id}
         {/* ==================================================================== */}
         {activeTab === "dossier" && (
           <div className="space-y-6 animate-fadeIn">
+            <FixtureHonestyBanner surface="Hub scout dossier" />
             {/* ACTION BAR FOR PRINT & COPY */}
             <div className="no-print bg-slate-900 border border-slate-800 rounded-3xl p-4 flex flex-col sm:flex-row items-center justify-between gap-3 shadow-xl">
               <div className="flex items-center gap-2">
                 <UserCheck className="w-5 h-5 text-emerald-400" />
                 <span className="text-xs font-black text-white uppercase tracking-wider">
-                  Verified Scout Dossier # {MOCK_ATHLETE_DOSSIER.id}
+                  Fixture Scout Dossier # {MOCK_ATHLETE_DOSSIER.id}
                 </span>
               </div>
 
@@ -1182,6 +1186,9 @@ GRIDIRON VERIFIED RECORD # ${MOCK_ATHLETE_DOSSIER.id}
 
             {/* PRINTABLE DOSSIER CONTAINER */}
             <div className="print-only-container bg-slate-900 border border-slate-800 rounded-3xl p-6 sm:p-8 space-y-6 shadow-2xl">
+              <p className="text-xs font-black uppercase tracking-wider text-amber-200 print-text-dark">
+                FIXTURE DATA — hub scout dossier is local sample data, not a verified scouting record.
+              </p>
               {/* ATHLETE HERO HEADER */}
               <div className="flex flex-col md:flex-row md:items-center justify-between gap-6 pb-6 border-b border-slate-800">
                 <div className="space-y-3">
@@ -1259,7 +1266,7 @@ GRIDIRON VERIFIED RECORD # ${MOCK_ATHLETE_DOSSIER.id}
                 <div className="bg-slate-950 p-5 rounded-2xl border border-slate-800 space-y-4">
                   <h3 className="text-xs font-black uppercase text-slate-400 tracking-wider flex items-center gap-2 border-b border-slate-800/80 pb-2">
                     <Zap className="w-4 h-4 text-cyan-400" />
-                    Verified Combine Metrics
+                    Fixture Combine Metrics
                   </h3>
 
                   <div className="grid grid-cols-3 gap-3">
@@ -1368,7 +1375,7 @@ GRIDIRON VERIFIED RECORD # ${MOCK_ATHLETE_DOSSIER.id}
                       </div>
 
                       <div className="pt-1 border-t border-slate-800 text-[10px] text-slate-500 font-bold flex justify-between">
-                        <span>{offer.offerType} Offer</span>
+                        <span>{offer.offerType === "Official Written" ? "Fixture Written" : "Fixture Verbal"} Offer</span>
                         <span>{offer.offerDate}</span>
                       </div>
                     </div>

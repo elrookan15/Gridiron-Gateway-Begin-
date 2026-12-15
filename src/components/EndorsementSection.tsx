@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { CoachEndorsement, CollegeDivision } from "../types";
 import { INITIAL_COACH_ENDORSEMENTS } from "../data/mockData";
+import { FixtureHonestyBanner } from "./FixtureHonestyBanner";
 import {
   ShieldCheck,
   Award,
@@ -80,22 +81,23 @@ export const EndorsementSection: React.FC<EndorsementSectionProps> = ({
 
   return (
     <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-xl space-y-6">
+      <FixtureHonestyBanner surface="Coach endorsements" />
       {/* Header & Leaderboard Boost Stats */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-800">
         <div>
           <div className="flex items-center gap-2">
             <span className="px-2.5 py-0.5 rounded-full bg-amber-500/10 text-amber-400 border border-amber-500/30 text-[10px] font-black uppercase tracking-wider flex items-center gap-1">
-              <Award className="w-3.5 h-3.5" /> Verified Coach Endorsements
+              <Award className="w-3.5 h-3.5" /> Fixture Coach Endorsements
             </span>
             <span className="text-[10px] text-emerald-400 font-bold bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/30 flex items-center gap-1">
               <TrendingUp className="w-3 h-3" /> +{totalBonusScore} Leaderboard Points Boost
             </span>
           </div>
           <h2 className="text-lg font-extrabold text-white mt-1 flex items-center gap-2">
-            Coach Testimonials & Verified Scout Evaluations
+            Coach Testimonials & Fixture Scout Notes
           </h2>
           <p className="text-xs text-slate-400">
-            Official character and talent assessments from High School Head Coaches, Division I Staff & Rivals/Under Armour Analysts.
+            Fixture character notes for local review. Not official scout evaluations.
           </p>
         </div>
 
@@ -116,7 +118,7 @@ export const EndorsementSection: React.FC<EndorsementSectionProps> = ({
           <div>
             <h4 className="font-extrabold text-white text-xs">How Endorsements Boost Top 250 Leaderboard Rank</h4>
             <p className="text-[11px] text-slate-400">
-              Verified endorsements add composite multiplier points, increasing athlete visibility to over 450+ Division I college recruiters.
+              Fixture endorsements are local sample notes. They are not verified coach evaluations.
             </p>
           </div>
         </div>
@@ -124,7 +126,7 @@ export const EndorsementSection: React.FC<EndorsementSectionProps> = ({
         <div className="flex items-center gap-3 bg-slate-900 px-3 py-2 rounded-xl border border-slate-800 shrink-0">
           <div className="text-center">
             <span className="text-[10px] text-slate-500 block">Total Endorsements</span>
-            <span className="font-extrabold text-white text-sm">{endorsements.length} Verified</span>
+            <span className="font-extrabold text-white text-sm">{endorsements.length} fixture</span>
           </div>
           <div className="w-px h-6 bg-slate-800"></div>
           <div className="text-center">

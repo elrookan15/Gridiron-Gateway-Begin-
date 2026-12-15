@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { X, Trophy, Zap, Shield, GraduationCap, ArrowRight, CheckCircle2 } from "lucide-react";
 import { TopRecruit } from "../types";
 import { MOCK_TOP_RECRUITS } from "../data/mockData";
+import { FixtureHonestyBanner } from "./FixtureHonestyBanner";
 
 interface RecruitComparisonModalProps {
   isOpen: boolean;
@@ -40,6 +41,9 @@ export const RecruitComparisonModal: React.FC<RecruitComparisonModalProps> = ({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md overflow-y-auto">
       <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-6xl overflow-hidden shadow-2xl my-8">
+        <div className="px-6 pt-4">
+          <FixtureHonestyBanner surface="Recruit comparison" />
+        </div>
         {/* Header */}
         <div className="px-6 py-4 bg-slate-950 border-b border-slate-800 flex items-center justify-between">
           <div className="flex items-center gap-3">

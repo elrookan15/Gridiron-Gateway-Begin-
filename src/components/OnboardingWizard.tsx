@@ -4,6 +4,7 @@ import { CheckCircle2, ChevronRight, ChevronLeft, Sparkles, Plus, Trash2, Shield
 
 import { X } from "lucide-react";
 import { INITIAL_ATHLETE_PROFILE } from "../data/mockData";
+import { FixtureHonestyBanner } from "./FixtureHonestyBanner";
 
 export interface OnboardingWizardProps {
   profile?: AthleteProfile;
@@ -157,7 +158,8 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({
   const progressPercent = Math.round((currentStep / STEPS.length) * 100);
 
   return (
-    <div className="max-w-5xl mx-auto px-4 py-8 text-white">
+    <div className="max-w-5xl mx-auto px-4 py-8 text-white space-y-4">
+      <FixtureHonestyBanner surface="Onboarding wizard" />
       {/* Header Banner */}
       <div className="bg-gradient-to-r from-slate-900 via-slate-900 to-emerald-950 p-6 rounded-2xl border border-slate-800 shadow-xl mb-8 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
         <div>

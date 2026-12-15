@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { AthleteProfile, CollegeOffer } from "../types";
+import { FixtureHonestyBanner } from "./FixtureHonestyBanner";
 import {
   Award,
   BookOpen,
@@ -140,7 +141,7 @@ export const AthleteDossier: React.FC<AthleteDossierProps> = ({
   const [copyNotice, setCopyNotice] = useState<string | null>(null);
 
   // Formatted Scout Package String for Clipboard
-  const scoutPackageText = `Scout Package: ${profile.fullName} | ${profile.starRating || 5}-Star ${profile.primaryPosition} (${profile.gradClass}) | GPA: ${profile.gpa} (Core: ${profile.coreGpa}) | 40-Yard: ${profile.fortyTime}s (${profile.fortyTimingType}) | Height/Weight: ${profile.heightFeet}'${profile.heightInches}" ${profile.weightLbs}lbs | Film: ${profile.hudlUrl}`;
+  const scoutPackageText = `FIXTURE SCOUT PACKAGE — local sample dossier, not a verified record. ${profile.fullName} | ${profile.starRating || 5}-Star ${profile.primaryPosition} (${profile.gradClass}) | GPA: ${profile.gpa} (Core: ${profile.coreGpa}) | 40-Yard: ${profile.fortyTime}s (${profile.fortyTimingType}) | Height/Weight: ${profile.heightFeet}'${profile.heightInches}" ${profile.weightLbs}lbs | Film: ${profile.hudlUrl}`;
 
   const handleCopyScoutPackage = () => {
     navigator.clipboard.writeText(scoutPackageText);
@@ -154,6 +155,7 @@ export const AthleteDossier: React.FC<AthleteDossierProps> = ({
 
   return (
     <div className="max-w-6xl mx-auto px-4 sm:px-6 py-8 text-slate-100 space-y-8 antialiased print:p-0 print:m-0 print:max-w-full print:bg-white print:text-slate-900">
+      <FixtureHonestyBanner surface="Standalone athlete dossier" />
       {/* Toast Notification */}
       {copyNotice && (
         <div className="fixed bottom-6 right-6 z-50 bg-emerald-400 text-slate-950 font-black px-4 py-3 rounded-2xl shadow-2xl border border-emerald-300 flex items-center gap-2.5 text-xs animate-bounce print:hidden">
@@ -170,13 +172,13 @@ export const AthleteDossier: React.FC<AthleteDossierProps> = ({
           </div>
           <div>
             <h2 className="text-sm font-black text-white uppercase tracking-wider flex items-center gap-2">
-              Verified Recruiting Dossier
-              <span className="px-2 py-0.5 rounded-md bg-emerald-500/20 text-emerald-400 text-[10px] border border-emerald-500/40 font-bold">
-                NCAA Verified
+              Fixture Recruiting Dossier
+              <span className="px-2 py-0.5 rounded-md bg-amber-500/20 text-amber-300 text-[10px] border border-amber-500/40 font-bold">
+                FIXTURE DATA
               </span>
             </h2>
             <p className="text-xs text-slate-400">
-              Official player dossier formatted for college coaching staff evaluations & export.
+              Fixture player dossier for local review. Not an official NCAA export.
             </p>
           </div>
         </div>
@@ -318,7 +320,7 @@ export const AthleteDossier: React.FC<AthleteDossierProps> = ({
           <div className="flex items-center justify-between pb-3 border-b border-slate-800 print:border-slate-300">
             <h3 className="font-black text-white text-base uppercase tracking-wider flex items-center gap-2 print:text-black">
               <Activity className="w-5 h-5 text-emerald-400 print:text-black" />
-              Verified Physical & Combine Metrics
+              Fixture Physical & Combine Metrics
             </h3>
             <span className="px-2.5 py-0.5 rounded-md bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 text-[10px] font-black uppercase tracking-wider print:bg-slate-100 print:text-black">
               Laser Measured
@@ -536,7 +538,7 @@ export const AthleteDossier: React.FC<AthleteDossierProps> = ({
               Scholarship Offers & Timeline ({profile.offers?.length || 0})
             </h3>
             <p className="text-xs text-slate-400 print:text-slate-700">
-              Verified Division I, II, III & NAIA collegiate offers extended to this student-athlete.
+              Fixture Division I, II, III & NAIA offers shown for local review only.
             </p>
           </div>
           <span className="px-3 py-1 rounded-full bg-amber-500/10 text-amber-300 border border-amber-500/30 text-xs font-black print:bg-slate-100 print:text-black">
@@ -571,7 +573,7 @@ export const AthleteDossier: React.FC<AthleteDossierProps> = ({
                 <div className="pt-2 border-t border-slate-800/80 flex items-center justify-between text-xs print:border-slate-300">
                   <span className="text-slate-400 text-[11px] print:text-slate-600">Status:</span>
                   <span className="font-extrabold text-amber-400 bg-amber-500/10 px-2 py-0.5 rounded border border-amber-500/20 text-[11px] print:bg-slate-200 print:text-black">
-                    Official Offer
+                    Fixture Offer
                   </span>
                 </div>
               </div>
@@ -585,7 +587,7 @@ export const AthleteDossier: React.FC<AthleteDossierProps> = ({
         <div className="flex justify-between items-end">
           <div>
             <p className="font-bold text-black">Gridiron Gateway Compliance & Recruiting Service</p>
-            <p>Verified Student-Athlete Scouting Dossier • Generated {new Date().toLocaleDateString()}</p>
+            <p>FIXTURE DATA — local sample dossier, not a verified scouting record • Generated {new Date().toLocaleDateString()}</p>
           </div>
           <div className="text-right border-t border-black pt-1 w-48">
             <p className="text-[10px] uppercase font-bold text-slate-600">Head Coach Verification Signature</p>
