@@ -35,6 +35,11 @@ async function main(): Promise<void> {
   check("BioScan client does not send the shared API token", !read("src/components/BioScanTelemetryModule.tsx").includes("API_ACCESS_TOKEN"));
   check("BioScan client opens the socket with the user JWT", read("src/components/BioScanTelemetryModule.tsx").includes("access_token"));
   check("server BioScan upgrade verifies the user JWT", read("server.ts").includes("verifySupabaseAccessToken"));
+  const serverSource = read("server.ts");
+  check("message send ignores body parental consent", !serverSource.includes("has_parental_consent === true"));
+  check("clearance ignores body evalDate", !serverSource.includes("body.evalDate"));
+  check("telemetry broadcast is recipient-scoped", serverSource.includes("telemetryRecipientAllowed"));
+  check("escrow persist writes school_id", read("src/lib/escrowPersist.ts").includes("school_id: c.schoolId"));
   const helper = read("src/lib/spaApiAuth.ts");
   check(
     "client bundle helper never reads a shared API secret",

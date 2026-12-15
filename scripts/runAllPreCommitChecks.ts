@@ -83,6 +83,10 @@ try {
   execSync("npx tsx src/noHostPinTestSuite.ts", { stdio: "inherit" });
   console.log("");
 
+  console.log("1️⃣8️⃣ Executing SPA Express JWT and route authorization gate...");
+  execSync("npm run test:spa-express-auth", { stdio: "inherit" });
+  console.log("");
+
   console.log("⚡ ==================================================");
   console.log("🟢 ALL PRE-COMMIT STATUTORY, DIRECTORY, TELEMETRY, FEDEROV & TYPE CHECKS PASSED");
   console.log("⚡ ==================================================");

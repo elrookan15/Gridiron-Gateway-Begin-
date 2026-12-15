@@ -7,17 +7,24 @@ import type { NextFunction, Request, Response } from "express";
 import {
   evaluateApiAuthorization,
   authorizeBioscanUpgrade,
+  athleteCoachBound,
+  auditRowsForSchool,
   bindJwtIdentity,
   bioscanUpgradeLogPath,
   campaignReleaseAllowed,
   campaignsForSchool,
+  consentStatusVerified,
+  escrowOfficerId,
+  messagingFactsFromServer,
   parentConsentsForPrincipal,
   requireApiAuthorization,
+  telemetryRecipientAllowed,
 } from "./apiAuthorization";
 import {
   apiAuthGate,
   requireApiAuth,
   createRateLimiter,
+  createSocketRateLimiter,
   setAccessTokenVerifierForTests,
   type AuthenticatedApiRequest,
 } from "./serverSecurity";
@@ -287,6 +294,47 @@ async function main(): Promise<void> {
   );
   check("athlete reads only own parent-consent rows", visibleConsents.length === 1 && visibleConsents[0]?.athleteId === "athlete-1");
 
+  const aliasAthleteConsents = parentConsentsForPrincipal(
+    [{ athleteId: "athlete-1" }, { athleteId: "athlete-2" }],
+    "ATHLETE",
+    "athlete-1",
+  );
+  check(
+    "athlete alias reads only own parent-consent rows",
+    aliasAthleteConsents.length === 1 && aliasAthleteConsents[0]?.athleteId === "athlete-1",
+  );
+
+  const aliasComplianceConsents = parentConsentsForPrincipal(
+    [{ athleteId: "athlete-1" }, { athleteId: "athlete-2" }],
+    "COMPLIANCE",
+    "officer-1",
+  );
+  check("compliance alias reads tenant consent rows", aliasComplianceConsents.length === 2);
+
+  const athleteSchoolSpoof = invokeAuthz(
+    fakeReq({
+      method: "POST",
+      path: "/api/messages/send",
+      role: "ATHLETE_RECRUIT",
+      userId: "athlete-1",
+      schoolId: "cfbd-1",
+      body: { school_id: "cfbd-9", coach_id: "coach-1", recruit_id: "athlete-1", message_text: "hello" },
+    }),
+  );
+  check("athlete cannot claim another school", athleteSchoolSpoof.status === 403 && !athleteSchoolSpoof.nextCalled);
+
+  const athleteNoSchool = invokeAuthz(
+    fakeReq({
+      method: "POST",
+      path: "/api/messages/send",
+      role: "ATHLETE_RECRUIT",
+      userId: "athlete-1",
+      schoolId: null,
+      body: { coach_id: "coach-1", recruit_id: "athlete-1", message_text: "hello" },
+    }),
+  );
+  check("athlete school-scoped send requires a JWT school", athleteNoSchool.status === 403 && !athleteNoSchool.nextCalled);
+
   const scopedCampaigns = campaignsForSchool(
     [{ schoolId: "cfbd-1" }, { schoolId: "cfbd-9" }, {}],
     "cfbd-1",
@@ -313,15 +361,39 @@ async function main(): Promise<void> {
   });
   check("athlete cannot open another athlete BioScan stream", athleteStream.status === 403 && !athleteStream.ok);
 
+  const aliasAthleteStream = authorizeBioscanUpgrade({
+    pathname: "/api/v1/bioscan/stream/athlete-9",
+    protocolToken: "user-jwt",
+    queryToken: "",
+    role: "ATHLETE",
+    userId: "athlete-1",
+    verified: true,
+  });
+  check("athlete alias cannot open another athlete BioScan stream", aliasAthleteStream.status === 403 && !aliasAthleteStream.ok);
+
   const staffStream = authorizeBioscanUpgrade({
     pathname: "/api/v1/bioscan/stream/athlete-9",
     protocolToken: "user-jwt",
     queryToken: "",
     role: "POSITION_COACH",
     userId: "coach-2",
+    schoolId: "cfbd-1",
+    athleteSchoolId: "cfbd-1",
     verified: true,
   });
-  check("position coach may open a BioScan stream", staffStream.ok);
+  check("position coach may open a BioScan stream inside the tenant", staffStream.ok);
+
+  const staffOtherSchool = authorizeBioscanUpgrade({
+    pathname: "/api/v1/bioscan/stream/athlete-9",
+    protocolToken: "user-jwt",
+    queryToken: "",
+    role: "POSITION_COACH",
+    userId: "coach-2",
+    schoolId: "cfbd-1",
+    athleteSchoolId: "cfbd-9",
+    verified: true,
+  });
+  check("position coach cannot open another school's BioScan stream", staffOtherSchool.status === 403 && !staffOtherSchool.ok);
 
   check(
     "websocket log path drops the query string",
@@ -331,6 +403,67 @@ async function main(): Promise<void> {
   check(
     "escrow release requires matching campaign tenant",
     campaignReleaseAllowed("cfbd-1", "cfbd-1") && !campaignReleaseAllowed(undefined, "cfbd-1") && !campaignReleaseAllowed("cfbd-2", "cfbd-1"),
+  );
+
+  check("raw VERIFIED consent status normalizes to verified", consentStatusVerified("VERIFIED") && consentStatusVerified("COPPA / FERPA Verified"));
+  check("pending consent status is not verified", !consentStatusVerified("PENDING_PARENT_VERIFICATION"));
+
+  const bodyIgnored = messagingFactsFromServer(
+    [{ athleteId: "athlete-1", minorSafetyStatus: "PENDING_PARENT_VERIFICATION", athleteAge: 16 }],
+    "athlete-1",
+  );
+  check(
+    "messaging facts use the consent record and ignore a verified body claim",
+    bodyIgnored.athleteAge === 16 && bodyIgnored.hasParentalConsent === false,
+  );
+
+  const verifiedFacts = messagingFactsFromServer(
+    [{ athleteId: "athlete-1", minorSafetyStatus: "VERIFIED", athleteAge: 17 }],
+    "athlete-1",
+  );
+  check("normalized verified consent unlocks the server consent fact", verifiedFacts.hasParentalConsent === true);
+
+  check(
+    "athlete coach must belong to the JWT school",
+    athleteCoachBound([{ coachId: "coach-1", schoolId: "cfbd-1" }], "coach-1", "cfbd-1") &&
+      !athleteCoachBound([{ coachId: "coach-1", schoolId: "cfbd-9" }], "coach-1", "cfbd-1") &&
+      !athleteCoachBound([], "coach-1", "cfbd-1"),
+  );
+
+  check(
+    "forged escrow officer id is rejected",
+    escrowOfficerId("officer-1", "officer-9") === null && escrowOfficerId("officer-1", "officer-1") === "officer-1",
+  );
+
+  const scopedAudit = auditRowsForSchool(
+    [{ school_id: "cfbd-1" }, { school_id: "cfbd-9" }, {}],
+    "cfbd-1",
+  );
+  check("audit rows drop other tenants and rows with no school", scopedAudit.length === 1);
+
+  check(
+    "telemetry stays on the subscribed athlete and tenant",
+    telemetryRecipientAllowed(
+      { role: "ATHLETE_RECRUIT", userId: "athlete-1", schoolId: "cfbd-1", subscribedAthleteId: "athlete-1" },
+      "athlete-1",
+      "cfbd-1",
+    ) &&
+      !telemetryRecipientAllowed(
+        { role: "ATHLETE_RECRUIT", userId: "athlete-1", schoolId: "cfbd-1", subscribedAthleteId: "athlete-1" },
+        "athlete-9",
+        "cfbd-1",
+      ) &&
+      !telemetryRecipientAllowed(
+        { role: "POSITION_COACH", userId: "coach-2", schoolId: "cfbd-1", subscribedAthleteId: "athlete-1" },
+        "athlete-1",
+        "cfbd-9",
+      ),
+  );
+
+  const socketLimit = createSocketRateLimiter({ windowMs: 60_000, max: 2 });
+  check(
+    "websocket rate limiter rejects the third message",
+    socketLimit("athlete-1") && socketLimit("athlete-1") && !socketLimit("athlete-1"),
   );
 
   const limiter = createRateLimiter({ windowMs: 60_000, max: 2, name: "pre-auth-test" });

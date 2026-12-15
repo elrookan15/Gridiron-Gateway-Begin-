@@ -6,6 +6,7 @@ import {
   verifySupabaseAccessToken,
   type SupabaseJwtResult,
 } from "./lib/supabaseJwt";
+import { parseGatewayStaffRole } from "./lib/staffRbac";
 
 type AccessTokenVerifier = (token: string) => Promise<SupabaseJwtResult>;
 
@@ -115,7 +116,7 @@ export async function requireApiAuth(req: Request, res: Response, next: NextFunc
 
   const authed = req as AuthenticatedApiRequest;
   authed.gatewayUserId = verified.userId;
-  authed.gatewayRole = verified.gatewayRole;
+  authed.gatewayRole = parseGatewayStaffRole(verified.gatewayRole);
   authed.gatewaySchoolId = verified.schoolId;
   authed.gatewayOps = false;
   next();
@@ -127,7 +128,7 @@ export function apiAuthGate(req: Request, res: Response, next: NextFunction): vo
 
 export function requireGatewayRoles(roles: readonly string[]) {
   return (req: Request, res: Response, next: NextFunction): void => {
-    const role = (req as AuthenticatedApiRequest).gatewayRole;
+    const role = parseGatewayStaffRole((req as AuthenticatedApiRequest).gatewayRole);
     const openDev =
       isLocalAuthBypassAllowed() &&
       !process.env.API_ACCESS_TOKEN?.trim() &&
@@ -243,6 +244,21 @@ export function createRateLimiter(options: { windowMs: number; max: number; name
     recent.push(now);
     hits.set(key, recent);
     next();
+  };
+}
+
+export function createSocketRateLimiter(options: { windowMs: number; max: number }) {
+  const hits = new Map<string, number[]>();
+  return (key: string, now = Date.now()): boolean => {
+    const windowStart = now - options.windowMs;
+    const recent = (hits.get(key) || []).filter((stamp) => stamp > windowStart);
+    if (recent.length >= options.max) {
+      hits.set(key, recent);
+      return false;
+    }
+    recent.push(now);
+    hits.set(key, recent);
+    return true;
   };
 }
 

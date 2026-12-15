@@ -17,6 +17,8 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 | 2026-12-15 | Retired host references removed; deploy target TBD | other | devops | Active |
 | 2026-12-15 | SPA callers lacked a user JWT for Express | security | integration | Active |
 | 2026-12-15 | Express JWT gate had no route authorization | security | integration | Active |
+| 2026-12-15 | Express authz left consent, aliases, sockets, and tenant lists open | security | integration | Active |
+| 2026-12-15 | Messaging, sockets, and audit still trusted client tenant claims | security | integration | Active |
 
 ## Entries
 
@@ -184,5 +186,19 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Green Test: `npx tsx src/spaExpressAuthzTestSuite.ts` passed alias, consent filter, campaign scope, websocket, rate-limit, and verifier-timeout checks.
 - Regression Guard: `test:spa-express-auth`.
 - Residual Risk: Live JWTs and `school_id` claims remain UNVERIFIED. Campaign rows without `schoolId` are omitted from the tenant list.
+- Recurrence Count: 1
+- Status: Active
+
+## [2026-12-15] Messaging, sockets, and audit still trusted client tenant claims
+
+- Category: security
+- Persona: integration
+- File(s): `server.ts`, `src/apiAuthorization.ts`, `src/serverSecurity.ts`, `src/complianceEngine.ts`, `src/lib/escrowPersist.ts`, `src/spaExpressAuthzTestSuite.ts`
+- Root Cause: BioScan broadcast every athlete update to every socket. Messaging clearance trusted body age, consent, and evalDate. Role aliases skipped the athlete pending-consent path. Athlete school scope was skipped. Escrow release stored a body officer id. Audit lists returned every tenant. Postgres escrow rows dropped `schoolId`.
+- Patch: Scope telemetry by subscribed athlete and school. Messaging reads consent and officer-attested age from the server consent store and uses the server clock. Normalize roles at the auth boundary. Bind athlete school and coach. Reject a forged officer id. Filter audit and escrow audit by JWT school. Persist `school_id` on escrow rows. Rate-limit socket messages.
+- Red Test: Before the patch, athlete alias consent reads, athlete school spoof, missing athlete school, and cross-school BioScan upgrade all failed the new authz asserts. Suite exit 1, 5 failures.
+- Green Test: `npm run test:spa-express-auth` after the patch.
+- Regression Guard: `test:spa-express-auth` in CI and pre-commit step 18.
+- Residual Risk: Live JWT school claims, hosted consent rows, and the escrow `school_id` migration are UNVERIFIED and were not applied. Staff BioScan upgrade fails closed until an athlete JWT or consent record maps that athlete to a school. Messaging stays blocked until a compliance officer attests age.
 - Recurrence Count: 1
 - Status: Active

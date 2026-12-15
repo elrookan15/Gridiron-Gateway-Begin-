@@ -16,6 +16,7 @@ import { runComplianceTestSuite } from "./src/complianceTestSuite";
 import {
   clampMessageText,
   createRateLimiter,
+  createSocketRateLimiter,
   isContactMethod,
   apiAuthGate,
   requireGatewayRoles,
@@ -41,14 +42,20 @@ import type {
 import { canReleaseNilEscrow } from "./src/lib/rallySafeReleaseGate";
 import { verifySupabaseAccessToken } from "./src/lib/supabaseJwt";
 import {
+  athleteCoachBound,
+  auditRowsForSchool,
   authorizeBioscanUpgrade,
   bioscanUpgradeLogPath,
   campaignReleaseAllowed,
   campaignsForSchool,
+  escrowOfficerId,
   isSidearmDirectoryUrl,
+  messagingFactsFromServer,
   parentConsentsForPrincipal,
   requireApiAuthorization,
+  telemetryRecipientAllowed,
 } from "./src/apiAuthorization";
+import { parseGatewayStaffRole } from "./src/lib/staffRbac";
 import {
   isDirectoryPostgresConfigured,
   persistCoachesToPostgres,
@@ -138,7 +145,18 @@ interface RolePermissions {
 }
 
 const BIOSCAN_TELEMETRY_DB: Record<string, BioscanTelemetry> = {};
-const ACTIVE_WS_CLIENTS = new Set<WebSocket>();
+const ATHLETE_SCHOOL_DB = new Map<string, string>();
+
+interface BioscanSocketClient {
+  ws: WebSocket;
+  userId: string;
+  role: string;
+  schoolId: string | null;
+  subscribedAthleteId: string;
+}
+
+const ACTIVE_WS_CLIENTS = new Map<WebSocket, BioscanSocketClient>();
+const bioscanSocketLimit = createSocketRateLimiter({ windowMs: 60_000, max: 30 });
 
 /** In-memory program/coach directory mirror; Postgres is product SOT when service role is set. */
 const PROGRAM_DIRECTORY_DB: CanonicalProgramRecord[] = [];
@@ -342,11 +360,25 @@ const broadcastTelemetryUpdate = (athleteId: string, speedMph: number, load: num
       isFatigued: load > 500,
     },
   });
+  const athleteSchoolId = ATHLETE_SCHOOL_DB.get(athleteId) ?? null;
 
-  for (const ws of ACTIVE_WS_CLIENTS) {
-    if (ws.readyState === WebSocket.OPEN) {
-      ws.send(payload);
+  for (const client of ACTIVE_WS_CLIENTS.values()) {
+    if (client.ws.readyState !== WebSocket.OPEN) continue;
+    if (
+      !telemetryRecipientAllowed(
+        {
+          role: client.role,
+          userId: client.userId,
+          schoolId: client.schoolId,
+          subscribedAthleteId: client.subscribedAthleteId,
+        },
+        athleteId,
+        athleteSchoolId,
+      )
+    ) {
+      continue;
     }
+    client.ws.send(payload);
   }
 };
 
@@ -593,12 +625,29 @@ app.post("/api/messages/send", mutateRateLimit, async (req, res) => {
     return res.status(400).json({ error: "Missing message_text." });
   }
 
+  const caller = req as import("./src/serverSecurity").AuthenticatedApiRequest;
+  const callerRole = parseGatewayStaffRole(caller.gatewayRole);
+  if (callerRole === "ATHLETE_RECRUIT") {
+    if (!athleteCoachBound(COLLEGE_COACHES_DB, coach_id, caller.gatewaySchoolId ?? null)) {
+      return res.status(403).json({
+        error: "COACH_UNBOUND",
+        message: "Athlete messages require a coach bound to the caller school.",
+      });
+    }
+  }
+  const facts = messagingFactsFromServer(PARENT_CONSENT_DB, recruit_id);
+  if (facts.athleteAge === null) {
+    return res.status(403).json({
+      error: "AGE_UNVERIFIED",
+      message: "Athlete age must come from a compliance-officer consent record.",
+    });
+  }
   const messagingGate = await executeAndLogComplianceGate({
-    schoolId: typeof req.body?.school_id === "string" ? req.body.school_id : "unspecified",
+    schoolId: caller.gatewaySchoolId ?? "unspecified",
     coachId: coach_id,
     athleteId: recruit_id,
-    athleteAge: typeof req.body?.athlete_age === "number" ? req.body.athlete_age : 0,
-    hasParentalConsent: req.body?.has_parental_consent === true,
+    athleteAge: facts.athleteAge,
+    hasParentalConsent: facts.hasParentalConsent,
     messagePayload: safeText,
     actionType: "DIRECT_MESSAGE",
   });
@@ -623,6 +672,7 @@ app.post("/api/messages/send", mutateRateLimit, async (req, res) => {
     writeAuditLog: true,
     message_text: safeText,
     raw_request_body: req.body,
+    school_id: caller.gatewaySchoolId ?? undefined,
   });
 
   if (result.decision !== "allowed") {
@@ -654,17 +704,24 @@ function isComplianceActionType(
 
 app.post("/api/v1/compliance/messaging-clearance", mutateRateLimit, async (req, res) => {
   const body = req.body ?? {};
-  const schoolId = typeof body.schoolId === "string" ? body.schoolId.trim() : "";
+  const caller = req as import("./src/serverSecurity").AuthenticatedApiRequest;
+  const schoolId = caller.gatewaySchoolId ?? "";
   const coachId = typeof body.coachId === "string" ? body.coachId.trim() : "";
   const athleteId = typeof body.athleteId === "string" ? body.athleteId.trim() : "";
-  const athleteAge = typeof body.athleteAge === "number" ? body.athleteAge : Number.NaN;
   const messagePayload = typeof body.messagePayload === "string" ? body.messagePayload : "";
   const actionType = body.actionType;
+  const facts = messagingFactsFromServer(PARENT_CONSENT_DB, athleteId);
 
-  if (!schoolId || !coachId || !athleteId || !Number.isFinite(athleteAge)) {
+  if (!schoolId || !coachId || !athleteId) {
     return res.status(400).json({
       error: "INVALID_CLEARANCE_REQUEST",
-      message: "schoolId, coachId, athleteId, and athleteAge are required.",
+      message: "schoolId, coachId, and athleteId are required.",
+    });
+  }
+  if (facts.athleteAge === null) {
+    return res.status(403).json({
+      error: "AGE_UNVERIFIED",
+      message: "Athlete age must come from a compliance-officer consent record.",
     });
   }
 
@@ -679,11 +736,10 @@ app.post("/api/v1/compliance/messaging-clearance", mutateRateLimit, async (req, 
     schoolId,
     coachId,
     athleteId,
-    athleteAge,
-    hasParentalConsent: body.hasParentalConsent === true,
+    athleteAge: facts.athleteAge,
+    hasParentalConsent: facts.hasParentalConsent,
     messagePayload: clampMessageText(messagePayload) ?? "",
     actionType,
-    evalDate: typeof body.evalDate === "string" ? body.evalDate : undefined,
   });
 
   return res.status(evaluation.isCleared ? 200 : 403).json({
@@ -695,10 +751,12 @@ app.post("/api/v1/compliance/messaging-clearance", mutateRateLimit, async (req, 
   });
 });
 
-app.get("/api/compliance/audit-logs", (_req, res) => {
+app.get("/api/compliance/audit-logs", (req, res) => {
+  const caller = req as import("./src/serverSecurity").AuthenticatedApiRequest;
+  const logs = auditRowsForSchool(MESSAGE_SEND_ATTEMPTS_DB, caller.gatewaySchoolId ?? null);
   res.json({
-    total_logs: MESSAGE_SEND_ATTEMPTS_DB.length,
-    logs: MESSAGE_SEND_ATTEMPTS_DB,
+    total_logs: logs.length,
+    logs,
   });
 });
 
@@ -736,6 +794,8 @@ interface ParentConsentDbRecord {
   nilEscrowDisclosureAcknowledged: boolean;
   minorSafetyStatus: "COPPA_FERPA_VERIFIED" | "PENDING_PARENT_VERIFICATION";
   coppaComplianceStatus: "COPPA / FERPA Verified" | "Pending parent verification";
+  athleteAge?: number;
+  schoolId?: string;
   timestamp: string;
 }
 
@@ -882,7 +942,22 @@ app.post("/api/v1/compliance/parent-consent", mutateRateLimit, (req, res) => {
     }
 
     const caller = req as import("./src/serverSecurity").AuthenticatedApiRequest;
-    const athleteRequest = caller.gatewayRole === "ATHLETE_RECRUIT";
+    const callerRole = parseGatewayStaffRole(caller.gatewayRole);
+    const athleteRequest = callerRole === "ATHLETE_RECRUIT";
+    const officerRequest = callerRole === "COMPLIANCE_OFFICER";
+    if (!athleteRequest && !officerRequest) {
+      return res.status(403).json({
+        error: "FORBIDDEN",
+        message: "Consent verification requires a compliance officer.",
+      });
+    }
+    const officerAge = typeof body.athleteAge === "number" ? body.athleteAge : Number.NaN;
+    if (officerRequest && (!Number.isInteger(officerAge) || officerAge < 0 || officerAge > 120)) {
+      return res.status(400).json({
+        error: "AGE_REQUIRED",
+        message: "Compliance officers must attest athleteAge as an integer from 0 to 120.",
+      });
+    }
     const record: ParentConsentDbRecord = {
       id: `consent_${Date.now()}`,
       athleteId: athleteRequest && caller.gatewayUserId ? caller.gatewayUserId : athleteId,
@@ -895,8 +970,13 @@ app.post("/api/v1/compliance/parent-consent", mutateRateLimit, (req, res) => {
       nilEscrowDisclosureAcknowledged: true,
       minorSafetyStatus: athleteRequest ? "PENDING_PARENT_VERIFICATION" : "COPPA_FERPA_VERIFIED",
       coppaComplianceStatus: athleteRequest ? "Pending parent verification" : "COPPA / FERPA Verified",
+      athleteAge: officerRequest ? officerAge : undefined,
+      schoolId: caller.gatewaySchoolId ?? undefined,
       timestamp: new Date().toISOString(),
     };
+    if (athleteRequest && caller.gatewaySchoolId) {
+      ATHLETE_SCHOOL_DB.set(record.athleteId, caller.gatewaySchoolId);
+    }
 
     PARENT_CONSENT_DB.unshift(record);
 
@@ -926,11 +1006,16 @@ app.post("/api/v1/compliance/parent-consent", mutateRateLimit, (req, res) => {
 
 app.get("/api/v1/compliance/parent-consent", (req, res) => {
   const caller = req as import("./src/serverSecurity").AuthenticatedApiRequest;
-  const consents = parentConsentsForPrincipal(
+  const callerRole = parseGatewayStaffRole(caller.gatewayRole);
+  const visible = parentConsentsForPrincipal(
     PARENT_CONSENT_DB,
-    caller.gatewayRole ?? null,
+    callerRole,
     caller.gatewayUserId ?? null,
   );
+  const consents =
+    callerRole === "COMPLIANCE_OFFICER"
+      ? visible.filter((record) => !caller.gatewaySchoolId || record.schoolId === caller.gatewaySchoolId)
+      : visible;
   res.json({ total: consents.length, consents });
 });
 
@@ -1246,6 +1331,15 @@ app.get("/api/v1/rallysafe/campaigns", async (req, res) => {
 app.post("/api/v1/rallysafe/campaigns/:campaignId/release", mutateRateLimit, async (req, res) => {
   const { campaignId } = req.params;
   const { milestoneId, verificationProofUrl, complianceOfficerId } = req.body ?? {};
+  const releaseCaller = req as import("./src/serverSecurity").AuthenticatedApiRequest;
+  const officerId = escrowOfficerId(releaseCaller.gatewayUserId ?? null, complianceOfficerId);
+  if (!officerId) {
+    return res.status(403).json({
+      error: "OFFICER_MISMATCH",
+      message: "complianceOfficerId must match the authenticated officer.",
+      campaignId,
+    });
+  }
 
   if (typeof milestoneId !== "string" || typeof verificationProofUrl !== "string") {
     return res.status(400).json({
@@ -1328,8 +1422,7 @@ app.post("/api/v1/rallysafe/campaigns/:campaignId/release", mutateRateLimit, asy
     campaignId,
     milestoneId,
     verificationProofUrl,
-    complianceOfficerId:
-      typeof complianceOfficerId === "string" ? complianceOfficerId : "UNASSIGNED",
+    complianceOfficerId: officerId,
     stripeTransferId,
     timestamp: new Date().toISOString(),
     status: "RELEASED",
@@ -1426,12 +1519,13 @@ app.post("/api/v1/rallysafe/webhooks/stripe", verifyStripeWebhook, async (req, r
   });
 });
 
-app.get("/api/v1/rallysafe/escrow/audit-log", (_req, res) => {
+app.get("/api/v1/rallysafe/escrow/audit-log", (req, res) => {
+  const caller = req as import("./src/serverSecurity").AuthenticatedApiRequest;
+  const scoped = campaignsForSchool(ESCROW_CAMPAIGNS_DB, caller.gatewaySchoolId ?? null);
   return res.json({
-    total_campaigns: ESCROW_CAMPAIGNS_DB.length,
-    campaigns: ESCROW_CAMPAIGNS_DB.map(({ stripeClientSecret, ...rest }) => ({
+    total_campaigns: scoped.length,
+    campaigns: scoped.map(({ stripeClientSecret, ...rest }) => ({
       ...rest,
-      // Never echo live client secrets in list endpoints
       stripeClientSecret: stripeClientSecret ? "[redacted]" : undefined,
     })),
   });
@@ -1543,12 +1637,15 @@ async function startServer() {
       }
 
       const verified = await verifySupabaseAccessToken(protocolToken);
+      const athleteId = requestUrl.pathname.split("/").filter(Boolean).at(-1) ?? "";
       const decision = authorizeBioscanUpgrade({
         pathname: requestUrl.pathname,
         protocolToken,
         queryToken,
         role: verified.ok ? verified.gatewayRole : null,
         userId: verified.ok ? verified.userId : null,
+        schoolId: verified.ok ? verified.schoolId : null,
+        athleteSchoolId: ATHLETE_SCHOOL_DB.get(athleteId) ?? null,
         verified: verified.ok === true,
       });
       if (!decision.ok) {
@@ -1569,24 +1666,73 @@ async function startServer() {
   });
 
   wss.on("connection", (ws, request) => {
-    ACTIVE_WS_CLIENTS.add(ws);
-    console.log(`[BioScan WebSocket] Client connected on ${bioscanUpgradeLogPath(request.url || "")}`);
+    void (async () => {
+      const requestUrl = new URL(request.url || "", "http://localhost");
+      const protocolToken = String(request.headers["sec-websocket-protocol"] || "")
+        .split(",")
+        .map((part) => part.trim())
+        .find(Boolean) || "";
+      const verified = await verifySupabaseAccessToken(protocolToken);
+      if (!verified.ok) {
+        ws.close();
+        return;
+      }
+      const role = parseGatewayStaffRole(verified.gatewayRole);
+      if (!role) {
+        ws.close();
+        return;
+      }
+      const subscribedAthleteId = requestUrl.pathname.split("/").filter(Boolean).at(-1) ?? "";
+      if (role === "ATHLETE_RECRUIT" && verified.schoolId) {
+        ATHLETE_SCHOOL_DB.set(verified.userId, verified.schoolId);
+      }
+      ACTIVE_WS_CLIENTS.set(ws, {
+        ws,
+        userId: verified.userId,
+        role,
+        schoolId: verified.schoolId,
+        subscribedAthleteId,
+      });
+      console.log(`[BioScan WebSocket] Client connected on ${bioscanUpgradeLogPath(request.url || "")}`);
 
-    ws.send(
-      JSON.stringify({
-        event: "TELEMETRY_UPDATE",
-        data: {
-          athleteId: "bio-1",
-          currentSpeedMph: 22.8,
-          cumulativeLoad: 512.0,
-          isFatigued: true,
-        },
-      })
-    );
+      const athleteSchoolId = ATHLETE_SCHOOL_DB.get(subscribedAthleteId) ?? null;
+      if (
+        telemetryRecipientAllowed(
+          {
+            role,
+            userId: verified.userId,
+            schoolId: verified.schoolId,
+            subscribedAthleteId,
+          },
+          subscribedAthleteId,
+          athleteSchoolId,
+        )
+      ) {
+        ws.send(
+          JSON.stringify({
+            event: "TELEMETRY_UPDATE",
+            data: {
+              athleteId: subscribedAthleteId,
+              currentSpeedMph: 22.8,
+              cumulativeLoad: 512.0,
+              isFatigued: true,
+            },
+          }),
+        );
+      }
 
-    ws.on("close", () => {
-      ACTIVE_WS_CLIENTS.delete(ws);
-      console.log("[BioScan WebSocket] Client disconnected");
+      ws.on("message", () => {
+        if (!bioscanSocketLimit(verified.userId)) {
+          ws.close();
+        }
+      });
+
+      ws.on("close", () => {
+        ACTIVE_WS_CLIENTS.delete(ws);
+        console.log("[BioScan WebSocket] Client disconnected");
+      });
+    })().catch(() => {
+      ws.close();
     });
   });
 

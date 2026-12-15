@@ -26,6 +26,7 @@ export interface EscrowCampaignRecord {
   stripeMilestoneVerified: boolean;
   athleteInTransferPortal: boolean;
   regulatoryPlane: NilRegulatoryPlane;
+  schoolId?: string;
 }
 
 function toRow(c: EscrowCampaignRecord): Record<string, unknown> {
@@ -48,6 +49,7 @@ function toRow(c: EscrowCampaignRecord): Record<string, unknown> {
     stripe_milestone_verified: c.stripeMilestoneVerified,
     athlete_in_transfer_portal: c.athleteInTransferPortal,
     regulatory_plane: c.regulatoryPlane,
+    school_id: c.schoolId ?? null,
     created_at: c.created_at,
     updated_at: new Date().toISOString(),
   };
@@ -78,6 +80,7 @@ function fromRow(row: Record<string, unknown>): EscrowCampaignRecord {
     stripeMilestoneVerified: Boolean(row.stripe_milestone_verified),
     athleteInTransferPortal: Boolean(row.athlete_in_transfer_portal),
     regulatoryPlane: row.regulatory_plane as NilRegulatoryPlane,
+    schoolId: typeof row.school_id === "string" ? row.school_id : undefined,
   };
 }
 

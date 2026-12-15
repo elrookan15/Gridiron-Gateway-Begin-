@@ -47,12 +47,12 @@ const POLICIES: readonly RoutePolicy[] = [
   { methods: ["GET"], pattern: "/api/compliance/status", roles: STAFF, ops: false, schoolScoped: true, athleteSelf: false },
   { methods: ["POST"], pattern: "/api/messages/send", roles: ["HEAD_COACH_GM", "POSITION_COACH", "ATHLETE_RECRUIT"], ops: false, schoolScoped: true, athleteSelf: true },
   { methods: ["POST"], pattern: "/api/v1/compliance/messaging-clearance", roles: STAFF, ops: false, schoolScoped: true, athleteSelf: false },
-  { methods: ["GET"], pattern: "/api/compliance/audit-logs", roles: ["COMPLIANCE_OFFICER"], ops: false, schoolScoped: false, athleteSelf: false },
+  { methods: ["GET"], pattern: "/api/compliance/audit-logs", roles: ["COMPLIANCE_OFFICER"], ops: false, schoolScoped: true, athleteSelf: false },
   { methods: ["GET"], pattern: "/api/compliance/recruiting-periods", roles: ALL_ROLES, ops: false, schoolScoped: false, athleteSelf: false },
   { methods: ["POST"], pattern: "/api/v1/combines/laser-readings", roles: COACHES, ops: false, schoolScoped: true, athleteSelf: false },
   { methods: ["GET"], pattern: "/api/v1/combines/laser-entries", roles: STAFF, ops: false, schoolScoped: false, athleteSelf: false },
-  { methods: ["POST"], pattern: "/api/v1/compliance/parent-consent", roles: ["ATHLETE_RECRUIT", "COMPLIANCE_OFFICER"], ops: false, schoolScoped: false, athleteSelf: true },
-  { methods: ["GET"], pattern: "/api/v1/compliance/parent-consent", roles: ["COMPLIANCE_OFFICER", "ATHLETE_RECRUIT"], ops: false, schoolScoped: false, athleteSelf: false },
+  { methods: ["POST"], pattern: "/api/v1/compliance/parent-consent", roles: ["ATHLETE_RECRUIT", "COMPLIANCE_OFFICER"], ops: false, schoolScoped: true, athleteSelf: true },
+  { methods: ["GET"], pattern: "/api/v1/compliance/parent-consent", roles: ["COMPLIANCE_OFFICER", "ATHLETE_RECRUIT"], ops: false, schoolScoped: true, athleteSelf: false },
   { methods: ["POST"], pattern: "/api/compliance/run-tests", roles: ["COMPLIANCE_OFFICER"], ops: false, schoolScoped: false, athleteSelf: false },
   { methods: ["POST"], pattern: "/api/ai/draft-email", roles: COACHES, ops: false, schoolScoped: true, athleteSelf: false },
   { methods: ["POST"], pattern: "/api/ai/scout-evaluation", roles: COACHES, ops: false, schoolScoped: true, athleteSelf: false },
@@ -60,7 +60,7 @@ const POLICIES: readonly RoutePolicy[] = [
   { methods: ["POST"], pattern: "/api/v1/rallysafe/campaigns", roles: ESCROW, ops: false, schoolScoped: true, athleteSelf: false },
   { methods: ["GET"], pattern: "/api/v1/rallysafe/campaigns", roles: ESCROW, ops: false, schoolScoped: true, athleteSelf: false },
   { methods: ["POST"], pattern: "/api/v1/rallysafe/campaigns/:campaignId/release", roles: ESCROW, ops: false, schoolScoped: true, athleteSelf: false },
-  { methods: ["GET"], pattern: "/api/v1/rallysafe/escrow/audit-log", roles: ["COMPLIANCE_OFFICER"], ops: false, schoolScoped: false, athleteSelf: false },
+  { methods: ["GET"], pattern: "/api/v1/rallysafe/escrow/audit-log", roles: ["COMPLIANCE_OFFICER"], ops: false, schoolScoped: true, athleteSelf: false },
   { methods: ["POST"], pattern: "/api/v1/film/auto-tag", roles: COACHES, ops: false, schoolScoped: true, athleteSelf: false },
   { methods: ["GET"], pattern: "/api/v1/auth/permissions/:role", roles: ALL_ROLES, ops: false, schoolScoped: false, athleteSelf: false },
 ];
@@ -184,9 +184,87 @@ export function parentConsentsForPrincipal<T extends { athleteId: string }>(
   role: string | null,
   userId: string | null,
 ): T[] {
-  if (role === "COMPLIANCE_OFFICER") return [...records];
-  if (role === "ATHLETE_RECRUIT" && userId) return records.filter((record) => record.athleteId === userId);
+  const normalized = parseGatewayStaffRole(role);
+  if (normalized === "COMPLIANCE_OFFICER") return [...records];
+  if (normalized === "ATHLETE_RECRUIT" && userId) return records.filter((record) => record.athleteId === userId);
   return [];
+}
+
+export function consentStatusVerified(status: string | null | undefined): boolean {
+  const normalized = (status ?? "")
+    .trim()
+    .toUpperCase()
+    .replace(/[\s/-]+/g, "_");
+  return (
+    normalized === "COPPA_FERPA_VERIFIED" ||
+    normalized === "VERIFIED" ||
+    normalized === "CONSENT_GRANTED"
+  );
+}
+
+export interface ConsentFactRecord {
+  athleteId: string;
+  minorSafetyStatus: string;
+  athleteAge?: number;
+}
+
+export function messagingFactsFromServer(
+  records: readonly ConsentFactRecord[],
+  athleteId: string,
+): { athleteAge: number | null; hasParentalConsent: boolean } {
+  const ageRow = records.find(
+    (record) => record.athleteId === athleteId && Number.isInteger(record.athleteAge),
+  );
+  return {
+    athleteAge: ageRow?.athleteAge ?? null,
+    hasParentalConsent: records.some(
+      (record) => record.athleteId === athleteId && consentStatusVerified(record.minorSafetyStatus),
+    ),
+  };
+}
+
+export function athleteCoachBound(
+  coaches: readonly { coachId: string; schoolId: string }[],
+  coachId: string,
+  schoolId: string | null,
+): boolean {
+  if (!schoolId || !coachId) return false;
+  return coaches.some((coach) => coach.coachId === coachId && coach.schoolId === schoolId);
+}
+
+export function escrowOfficerId(jwtUserId: string | null, bodyOfficerId: unknown): string | null {
+  if (!jwtUserId) return null;
+  if (typeof bodyOfficerId === "string" && bodyOfficerId.trim() && bodyOfficerId.trim() !== jwtUserId) {
+    return null;
+  }
+  return jwtUserId;
+}
+
+export function auditRowsForSchool<T extends { schoolId?: string; school_id?: string }>(
+  rows: readonly T[],
+  schoolId: string | null,
+): T[] {
+  if (!schoolId) return [];
+  return rows.filter((row) => row.schoolId === schoolId || row.school_id === schoolId);
+}
+
+export interface TelemetryRecipient {
+  role: string | null;
+  userId: string | null;
+  schoolId: string | null;
+  subscribedAthleteId: string;
+}
+
+export function telemetryRecipientAllowed(
+  recipient: TelemetryRecipient,
+  athleteId: string,
+  athleteSchoolId: string | null,
+): boolean {
+  const role = parseGatewayStaffRole(recipient.role);
+  if (!role || !recipient.userId || recipient.subscribedAthleteId !== athleteId) return false;
+  if (role === "ATHLETE_RECRUIT") return recipient.userId === athleteId;
+  if (!recipient.schoolId || !athleteSchoolId) return false;
+  return recipient.schoolId === athleteSchoolId;
 }
 
 export function campaignsForSchool<T>(
@@ -206,25 +284,27 @@ export interface BioscanUpgradeInput {
   queryToken: string;
   role: string | null;
   userId: string | null;
+  schoolId?: string | null;
+  athleteSchoolId?: string | null;
   verified: boolean;
 }
 
 export function authorizeBioscanUpgrade(input: BioscanUpgradeInput): { ok: boolean; status: number } {
   if (input.queryToken) return { ok: false, status: 401 };
-  if (!input.protocolToken || !input.verified || !input.userId || !input.role) {
+  const role = parseGatewayStaffRole(input.role);
+  if (!input.protocolToken || !input.verified || !input.userId || !role) {
     return { ok: false, status: 401 };
   }
   const athleteId = input.pathname.split("/").filter(Boolean).at(-1) ?? "";
   if (!athleteId || athleteId === "stream") return { ok: false, status: 403 };
-  if (input.role === "ATHLETE_RECRUIT" && athleteId !== input.userId) {
+  if (role === "ATHLETE_RECRUIT" && athleteId !== input.userId) {
     return { ok: false, status: 403 };
   }
-  if (
-    input.role !== "ATHLETE_RECRUIT" &&
-    input.role !== "HEAD_COACH_GM" &&
-    input.role !== "POSITION_COACH" &&
-    input.role !== "COMPLIANCE_OFFICER"
-  ) {
+  if (role === "ATHLETE_RECRUIT") return { ok: true, status: 101 };
+  if (role !== "HEAD_COACH_GM" && role !== "POSITION_COACH" && role !== "COMPLIANCE_OFFICER") {
+    return { ok: false, status: 403 };
+  }
+  if (!input.schoolId || !input.athleteSchoolId || input.schoolId !== input.athleteSchoolId) {
     return { ok: false, status: 403 };
   }
   return { ok: true, status: 101 };
@@ -264,7 +344,7 @@ export function evaluateApiAuthorization(req: Request): AuthzDecision {
     return deny(403, "FORBIDDEN", "This route requires a permitted gateway_role.");
   }
 
-  if (policy.schoolScoped && principal.role !== "ATHLETE_RECRUIT") {
+  if (policy.schoolScoped) {
     if (!principal.schoolId) {
       return deny(403, "TENANT_REQUIRED", "A server-set school_id claim is required.");
     }
@@ -293,6 +373,13 @@ export function evaluateApiAuthorization(req: Request): AuthzDecision {
     const coachId = textField(bodyRecord(req).coach_id);
     if (!coachId || coachId !== principal.userId) {
       return deny(403, "SENDER_MISMATCH", "coach_id must match the authenticated coach.");
+    }
+  }
+
+  if (path === "/api/messages/send" && principal.role === "ATHLETE_RECRUIT") {
+    const coachId = textField(bodyRecord(req).coach_id) || textField(bodyRecord(req).coachId);
+    if (!coachId) {
+      return deny(403, "COACH_UNBOUND", "Athlete messages require a coach bound to the caller school.");
     }
   }
 

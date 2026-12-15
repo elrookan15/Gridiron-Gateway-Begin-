@@ -36,6 +36,7 @@ export interface MessageSendAttemptRow {
   message_id: string | null;
   reason: string;
   source_citation?: string;
+  school_id?: string;
 }
 
 export interface CoachRecord {
@@ -194,6 +195,7 @@ function auditHash(
 function recordAttempt(
   row: Omit<MessageSendAttemptRow, "id">,
   writeAuditLog: boolean,
+  schoolId?: string,
 ): string | undefined {
   if (!writeAuditLog) return undefined;
   const id = `LOG-${new Date(row.attempted_at).getTime()}-${auditHash(
@@ -204,7 +206,7 @@ function recordAttempt(
     row.matched_period_id,
     row.reason,
   )}`;
-  MESSAGE_SEND_ATTEMPTS_DB.unshift({ ...row, id });
+  MESSAGE_SEND_ATTEMPTS_DB.unshift({ ...row, id, school_id: schoolId });
   return id;
 }
 
@@ -216,6 +218,7 @@ export function evaluateComplianceGate(params: {
   writeAuditLog: boolean;
   message_text?: string;
   raw_request_body?: Record<string, unknown>;
+  school_id?: string;
 }): {
   httpStatus: number;
   decision: "allowed" | "blocked" | "error";
@@ -227,7 +230,7 @@ export function evaluateComplianceGate(params: {
   audit_log_id?: string;
   message_id?: string;
 } {
-  const { coach_id, recruit_id, contact_method, override_timestamp, writeAuditLog, message_text } = params;
+  const { coach_id, recruit_id, contact_method, override_timestamp, writeAuditLog, message_text, school_id } = params;
 
   // 1. Authoritative DB Lookup for Coach & Recruit (Ignore client claim)
   const coach = COACHES_DB[coach_id];
@@ -248,7 +251,7 @@ export function evaluateComplianceGate(params: {
       contact_method,
       message_id: null,
       reason: errorReason,
-    }, writeAuditLog);
+    }, writeAuditLog, school_id);
     return {
       httpStatus: 403,
       decision: "error",
@@ -272,7 +275,7 @@ export function evaluateComplianceGate(params: {
       contact_method,
       message_id: null,
       reason: errorReason,
-    }, writeAuditLog);
+    }, writeAuditLog, school_id);
     return {
       httpStatus: 403,
       decision: "error",
@@ -309,7 +312,7 @@ export function evaluateComplianceGate(params: {
       contact_method,
       message_id: null,
       reason: errorReason,
-    }, writeAuditLog);
+    }, writeAuditLog, school_id);
     return {
       httpStatus: 403,
       decision: "error",
@@ -333,7 +336,7 @@ export function evaluateComplianceGate(params: {
       contact_method,
       message_id: null,
       reason: errorReason,
-    }, writeAuditLog);
+    }, writeAuditLog, school_id);
     return {
       httpStatus: 403,
       decision: "error",
@@ -364,7 +367,7 @@ export function evaluateComplianceGate(params: {
       message_id: null,
       reason: blockReason,
       source_citation: period.source_citation,
-    }, writeAuditLog);
+    }, writeAuditLog, school_id);
     return {
       httpStatus: 403,
       decision: "blocked",
@@ -393,7 +396,7 @@ export function evaluateComplianceGate(params: {
     message_id: messageId,
     reason: `Message send authorized under active ${period.period_type.toUpperCase()} period (${period.id}).`,
     source_citation: period.source_citation,
-  }, writeAuditLog);
+  }, writeAuditLog, school_id);
 
   if (writeAuditLog && auditId && messageId) {
     MESSAGES_DB.unshift({
