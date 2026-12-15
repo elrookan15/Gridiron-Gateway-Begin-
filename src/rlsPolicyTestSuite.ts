@@ -401,6 +401,17 @@ CREATE POLICY users_select_authenticated ON public.users FOR SELECT TO authentic
       WHERE users.id = auth.uid() AND users.role = 'HEAD_COACH'::user_role
     )
   );
+CREATE POLICY users_alias_role ON public.college_coaches AS RESTRICTIVE FOR SELECT TO authenticated
+  USING (EXISTS (
+    SELECT 1 FROM public.users u
+    WHERE u.id = auth.uid() AND u.role = 'COMPLIANCE_OFFICER'::user_role
+  ));
+CREATE POLICY users_any_role ON public.schools FOR SELECT TO authenticated
+  USING (EXISTS (
+    SELECT 1 FROM public.users
+    WHERE users.id = auth.uid()
+      AND users.role = ANY (ARRAY['HEAD_COACH'::user_role, 'COMPLIANCE_OFFICER'::user_role])
+  ));
 INSERT INTO public.program_directory (id, institution_name, classification, data_source)
 VALUES ('prog-fixture', 'Fixture Program', 'fcs', 'cfbd_api');
 INSERT INTO public.coaching_staff (id, program_id, full_name, title, staff_page_url, source, is_active)
@@ -484,6 +495,34 @@ function executeShapes(): void {
       "ALTER TABLE public.athlete_profiles ADD COLUMN contact_authorized boolean NOT NULL DEFAULT false;",
     );
     check("lean rehearsal adds contact_authorized so the COPPA guard can install", leanContact.status === 0, leanContact.output);
+    const leanConsentSchema = runPsql(
+      psql,
+      port,
+      "gg_rls_lean",
+      `CREATE TABLE public.parental_consents (
+         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+         athlete_id TEXT NOT NULL,
+         parent_name TEXT NOT NULL,
+         parent_email TEXT NOT NULL,
+         relationship TEXT NOT NULL,
+         coppa_consent BOOLEAN NOT NULL,
+         messaging_consent BOOLEAN NOT NULL,
+         biometric_consent BOOLEAN NOT NULL,
+         digital_signature TEXT NOT NULL
+       );
+       CREATE OR REPLACE FUNCTION public.fn_apply_parental_consent_authorization()
+       RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+       BEGIN
+         UPDATE public.athlete_profiles SET contact_authorized = TRUE WHERE athlete_id::text = NEW.athlete_id;
+         RETURN NEW;
+       END;
+       $$;
+       CREATE TRIGGER trg_apply_parental_consent
+         AFTER INSERT ON public.parental_consents
+         FOR EACH ROW
+         EXECUTE FUNCTION public.fn_apply_parental_consent_authorization();`,
+    );
+    check("lean parental consent migration applied", leanConsentSchema.status === 0, leanConsentSchema.output);
     const leanSeed = runPsql(psql, port, "gg_rls_lean", LEAN_SEED);
     check("lean fixture seeded", leanSeed.status === 0, leanSeed.output);
     const absentDb = runPsql(psql, port, "postgres", "CREATE DATABASE gg_rls_absent;");
@@ -531,6 +570,65 @@ function executeShapes(): void {
       "INSERT INTO public.athlete_profiles (athlete_id, first_name, last_name, grad_year, primary_position, star_rating) VALUES ('11111111-1111-1111-1111-111111111111', 'Self', 'Athlete', 2027, 'QB', 3);",
     );
     check("lean self-update fixture seeded", leanSelf.status === 0, leanSelf.output);
+    const leanConsentFlip = runPsql(
+      psql,
+      port,
+      "gg_rls_lean",
+      `INSERT INTO public.parental_consents (
+         athlete_id, parent_name, parent_email, relationship, coppa_consent, messaging_consent, biometric_consent, digital_signature
+       ) VALUES (
+         '11111111-1111-1111-1111-111111111111', 'Parent Name', 'parent@example.invalid', 'MOTHER', TRUE, TRUE, TRUE, 'Parent Name'
+       );
+       SELECT contact_authorized FROM public.athlete_profiles WHERE athlete_id = '11111111-1111-1111-1111-111111111111';`,
+    );
+    check(
+      "lean parental consent flips contact_authorized",
+      leanConsentFlip.status === 0 && leanConsentFlip.output.trim().endsWith("t"),
+      leanConsentFlip.output.trim(),
+    );
+    const leanConsentMiss = runPsql(
+      psql,
+      port,
+      "gg_rls_lean",
+      `INSERT INTO public.parental_consents (
+         athlete_id, parent_name, parent_email, relationship, coppa_consent, messaging_consent, biometric_consent, digital_signature
+       ) VALUES (
+         'missing-athlete', 'Parent Name', 'parent2@example.invalid', 'MOTHER', TRUE, TRUE, TRUE, 'Parent Name'
+       );`,
+    );
+    check(
+      "lean consent flip raises when no athlete row matches",
+      leanConsentMiss.status !== 0 && leanConsentMiss.output.includes("matched no athlete"),
+      leanConsentMiss.output.trim(),
+    );
+    const leanRevoke = runPsql(
+      psql,
+      port,
+      "gg_rls_lean",
+      `SELECT set_config('request.jwt.claim.sub', '11111111-1111-1111-1111-111111111111', false);
+       SET ROLE authenticated;
+       SELECT public.fn_revoke_contact_authorization('11111111-1111-1111-1111-111111111111');
+       RESET ROLE;
+       SELECT contact_authorized FROM public.athlete_profiles WHERE athlete_id = '11111111-1111-1111-1111-111111111111';`,
+    );
+    check(
+      "lean athlete can revoke contact authorization",
+      leanRevoke.status === 0 && leanRevoke.output.trim().endsWith("f"),
+      leanRevoke.output.trim(),
+    );
+    const leanRevokeMiss = runPsql(
+      psql,
+      port,
+      "gg_rls_lean",
+      `SELECT set_config('request.jwt.claim.sub', '99999999-9999-9999-9999-999999999999', false);
+       SET ROLE authenticated;
+       SELECT public.fn_revoke_contact_authorization('99999999-9999-9999-9999-999999999999');`,
+    );
+    check(
+      "lean revoke raises when no athlete row matches",
+      leanRevokeMiss.status !== 0 && leanRevokeMiss.output.includes("matched no athlete"),
+      leanRevokeMiss.output.trim(),
+    );
     assertAuthenticated(
       psql,
       port,
@@ -589,6 +687,39 @@ function executeShapes(): void {
       "UPDATE public.gridiron_rls_apply_state SET applied = false; DROP POLICY athlete_profiles_self_update ON public.athlete_profiles;",
     );
     check("lean half-apply marker cleared", halfApply.status === 0, halfApply.output);
+    const halfRollbackDb = runPsql(psql, port, "postgres", "CREATE DATABASE gg_rls_half;");
+    check("half-apply rollback database created", halfRollbackDb.status === 0, halfRollbackDb.output);
+    bootstrap(psql, port, "gg_rls_half");
+    const halfSchema = runPsql(
+      psql,
+      port,
+      "gg_rls_half",
+      `${leanSchema}
+       ALTER TABLE public.athlete_profiles ADD COLUMN contact_authorized boolean NOT NULL DEFAULT false;
+       ${LEAN_SEED}`,
+    );
+    check("half-apply rollback schema seeded", halfSchema.status === 0, halfSchema.output);
+    const halfMigration = runPsql(psql, port, "gg_rls_half", migration);
+    check("half-apply rollback migration completes", halfMigration.status === 0, halfMigration.output);
+    const halfBroken = runPsql(
+      psql,
+      port,
+      "gg_rls_half",
+      "UPDATE public.gridiron_rls_apply_state SET applied = false; DROP POLICY athlete_profiles_self_update ON public.athlete_profiles;",
+    );
+    check("half-apply state prepared for rollback", halfBroken.status === 0, halfBroken.output);
+    const halfRollback = runPsql(psql, port, "gg_rls_half", rollbackSql);
+    const halfGrant = runPsql(
+      psql,
+      port,
+      "gg_rls_half",
+      "SELECT has_table_privilege('anon', 'public.college_coaches', 'SELECT');",
+    );
+    check(
+      "rollback after half-apply completes and restores the snapshotted college_coaches grant",
+      halfRollback.status === 0 && halfGrant.output.trim() === "t",
+      `${halfRollback.output.trim()} grant=${halfGrant.output.trim()}`,
+    );
     const recovered = runPsql(psql, port, "gg_rls_lean", migration);
     const recoveredPolicy = runPsql(
       psql,
@@ -687,6 +818,28 @@ function executeShapes(): void {
       "composite rewrite keeps the restrictive users.role policy restrictive",
       restrictiveRewrite.output.startsWith("RESTRICTIVE") && restrictiveRewrite.output.includes("users_own_authorization"),
       restrictiveRewrite.output.trim(),
+    );
+    const aliasRewrite = runPsql(
+      psql,
+      port,
+      "gg_rls_composite",
+      "SELECT coalesce(qual, '') FROM pg_policies WHERE tablename = 'college_coaches' AND policyname = 'users_alias_role';",
+    );
+    check(
+      "composite rewrite covers an aliased users.role policy",
+      aliasRewrite.output.includes("users_own_authorization") && !aliasRewrite.output.includes("u.role"),
+      aliasRewrite.output.trim(),
+    );
+    const anyRewrite = runPsql(
+      psql,
+      port,
+      "gg_rls_composite",
+      "SELECT coalesce(qual, '') FROM pg_policies WHERE tablename = 'schools' AND policyname = 'users_any_role';",
+    );
+    check(
+      "composite rewrite casts an ANY role comparison to text",
+      anyRewrite.output.includes("users_own_authorization") && anyRewrite.output.includes("::text") && !anyRewrite.output.includes("users.role"),
+      anyRewrite.output.trim(),
     );
     const writeGrant = runPsql(
       psql,
@@ -997,6 +1150,99 @@ function executeShapes(): void {
       restoredPublic.status === 0 && restoredPublic.output.includes("public") && !restoredPublic.output.includes("\"PUBLIC\""),
       restoredPublic.output.trim(),
     );
+    const canonicalDb = runPsql(psql, port, "postgres", "CREATE DATABASE gg_rls_canonical;");
+    check("canonical database created", canonicalDb.status === 0, canonicalDb.output);
+    bootstrap(psql, port, "gg_rls_canonical");
+    const authUsers = runPsql(
+      psql,
+      port,
+      "gg_rls_canonical",
+      "CREATE TABLE IF NOT EXISTS auth.users (id uuid PRIMARY KEY);",
+    );
+    check("canonical auth.users stub created", authUsers.status === 0, authUsers.output);
+    const canonicalSchema = runPsql(
+      psql,
+      port,
+      "gg_rls_canonical",
+      `${fs.readFileSync(path.join(root, "schema.sql"), "utf8")}
+       ALTER TABLE public.athlete_profiles ADD COLUMN IF NOT EXISTS contact_authorized boolean NOT NULL DEFAULT false;`,
+    );
+    check("canonical schema applied", canonicalSchema.status === 0, canonicalSchema.output);
+    const canonicalMigration = runPsql(psql, port, "gg_rls_canonical", migration);
+    check("canonical schema migration completes", canonicalMigration.status === 0, canonicalMigration.output);
+    const canonicalLeft = runPsql(
+      psql,
+      port,
+      "gg_rls_canonical",
+      `SELECT count(*) FROM pg_policies
+       WHERE schemaname = 'public'
+         AND (
+           coalesce(qual, '') ~ 'users\\.role'
+           OR coalesce(with_check, '') ~ 'users\\.role'
+           OR coalesce(qual, '') ~ 'FROM[[:space:]]+(public\\.)?users([^a-z0-9_]|$)'
+           OR coalesce(with_check, '') ~ 'FROM[[:space:]]+(public\\.)?users([^a-z0-9_]|$)'
+         );`,
+    );
+    check("canonical rewrite leaves no unaliased users.role policy", canonicalLeft.output.trim() === "0", canonicalLeft.output.trim());
+    const canonicalAny = runPsql(
+      psql,
+      port,
+      "gg_rls_canonical",
+      `SELECT coalesce(qual, '') FROM pg_policies
+       WHERE tablename = 'scholarship_offers'
+         AND policyname = 'Athletes or college staff can update scholarship offers';`,
+    );
+    check(
+      "canonical ANY role policy rewrites through users_own_authorization",
+      canonicalAny.output.includes("users_own_authorization") && canonicalAny.output.includes("::text"),
+      canonicalAny.output.trim(),
+    );
+    const canonicalSchools = runPsql(
+      psql,
+      port,
+      "gg_rls_canonical",
+      `SELECT coalesce(qual, '') FROM pg_policies
+       WHERE tablename = 'schools' AND policyname = 'Compliance officers can insert/update schools';`,
+    );
+    check(
+      "canonical schools policy rewrites unaliased FROM users WHERE",
+      canonicalSchools.output.includes("users_own_authorization") && canonicalSchools.output.includes("WHERE"),
+      canonicalSchools.output.trim(),
+    );
+    const canonicalRollback = runPsql(psql, port, "gg_rls_canonical", rollbackSql);
+    const canonicalRestored = runPsql(
+      psql,
+      port,
+      "gg_rls_canonical",
+      `SELECT coalesce(qual, '') FROM pg_policies
+       WHERE tablename = 'schools' AND policyname = 'Compliance officers can insert/update schools';`,
+    );
+    check(
+      "canonical rollback restores the schools users.role policy",
+      canonicalRollback.status === 0 && canonicalRestored.output.includes("users") && !canonicalRestored.output.includes("users_own_authorization"),
+      `${canonicalRollback.output.trim()} ${canonicalRestored.output.trim()}`,
+    );
+
+    const publicDb = runPsql(psql, port, "postgres", "CREATE DATABASE gg_rls_public;");
+    check("public-policy database created", publicDb.status === 0, publicDb.output);
+    bootstrap(psql, port, "gg_rls_public");
+    const publicSchema = runPsql(psql, port, "gg_rls_public", COMPOSITE_DDL);
+    check("public-policy composite schema applied", publicSchema.status === 0, publicSchema.output);
+    const publicPolicySeed = runPsql(
+      psql,
+      port,
+      "gg_rls_public",
+      `CREATE POLICY fixture_public_role ON public.college_coaches AS RESTRICTIVE FOR SELECT TO PUBLIC
+         USING (EXISTS (SELECT 1 FROM public.users WHERE users.id = auth.uid() AND users.role = 'COMPLIANCE_OFFICER'::user_role));`,
+    );
+    check("public-policy users.role policy seeded", publicPolicySeed.status === 0, publicPolicySeed.output);
+    const publicApply = runPsql(psql, port, "gg_rls_public", migration);
+    check(
+      "TO PUBLIC users.role rewrite aborts",
+      publicApply.status !== 0 && publicApply.output.includes("TO PUBLIC"),
+      publicApply.output.trim(),
+    );
+
     const missingDb = runPsql(psql, port, "postgres", "CREATE DATABASE gg_rls_missing;");
     check("missing-snapshot database created", missingDb.status === 0, missingDb.output);
     bootstrap(psql, port, "gg_rls_missing");

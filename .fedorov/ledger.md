@@ -22,6 +22,7 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 | 2026-12-15 | Rollback dropped guards before the snapshot check | supabase-rls | security | Active |
 | 2026-12-15 | Athlete ranking self-edit, wiped users update, and invented rollback grants | supabase-rls | security | Active |
 | 2026-12-15 | users.role rewrite missed deparsed policies and rollback was not an inverse | supabase-rls | security | Active |
+| 2026-12-15 | users.role rewrite missed canonical shapes and rollback left dependent policies | supabase-rls | security | Active |
 
 ## Entries
 
@@ -267,4 +268,19 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Recurrence Count: 1
 - Status: Active
 - Audit: 2026-12-15, Jonathan, NACHO round-6. Do not merge. Do not apply live.
+
+## [2026-12-15] users.role rewrite missed canonical shapes and rollback left dependent policies
+
+- Category: supabase-rls
+- Persona: security
+- File(s): `supabase/migrations/20261215010000_athlete_column_split_and_ingest_rls.sql`, `supabase/rollbacks/20261215010000_athlete_column_split_and_ingest_rls.rollback.sql`, `src/rlsPolicyTestSuite.ts`
+- Root Cause: The rewrite fixture covered a composite shape only. Canonical `schema.sql` deparse uses unaliased `FROM users` and `users.role = ANY (ARRAY[...])`. Alias capture could consume `WHERE`. Aliased `u.role` did not match. `IN` and `ANY` enum comparisons were not cast to text. A rewritten `TO PUBLIC` policy cannot execute `users_own_authorization`. The policy snapshot covered five tables while rewrite covered public policies that mention `users` or `.role`, so rollback dropped `users_own_authorization` while other rewritten policies still depended on it. Function restore executed snapshot text without requiring a `CREATE FUNCTION`. The migration was not one transaction. The apply marker could be set after deferred branches. Lean consent flip and revoke were silent zero-row updates.
+- Patch: Wrap the migration in `BEGIN`/`COMMIT`. Rewrite aliases except SQL keywords, unaliased `FROM users`, `users_N.role`, and enum casts, including `ANY` arrays. Abort a rewritten `TO PUBLIC` policy and abort leftover users references. Snapshot policies on the five tables and every public policy whose predicate mentions `users` or `.role`. Drop current policies on those tables before function drops. Require function and trigger restore text to be `CREATE`. Set `applied` only after required functions exist and no leftover users.role policy remains. Raise when consent flip or revoke matches no athlete row. Rehearse rollback after a half-apply.
+- Red Test: The round-7 suite on `deb7b27` was not the failing run. After the first patch, the suite failed 7 checks: lean rollback could not drop `athlete_self_update_allowed`, alias rewrite returned empty because the fixture policy was permissive and dropped, canonical leftover count was 8 because `FROM users` matched `users_own_authorization`, canonical rollback refused an empty privilege snapshot, and the `TO PUBLIC` abort did not fire because the seeded policy was dropped as stray.
+- Green Test: `npx tsc --noEmit` exited 0. `npm run test:rls-policy` and `npm run test:pre-commit` passed on PostgreSQL 16, including canonical rewrite, `ANY` cast, schools `FROM users WHERE`, restrictive alias rewrite, `TO PUBLIC` abort, lean consent flip and revoke raises, half-apply rollback, and canonical rollback of the schools policy.
+- Regression Guard: `test:rls-policy`.
+- Residual Risk: Live apply, live rollback, and PostgreSQL 18 CI on this revision are UNVERIFIED. MERGE NO. APPLY NO.
+- Recurrence Count: 1
+- Status: Active
+- Audit: 2026-12-15, Jonathan, NACHO round-7. Do not merge. Do not apply live.
 

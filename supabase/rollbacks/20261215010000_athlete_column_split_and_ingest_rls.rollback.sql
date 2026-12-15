@@ -14,7 +14,8 @@ BEGIN
      OR to_regclass('public.gridiron_rls_policy_snapshot') IS NULL THEN
     RAISE EXCEPTION 'gridiron RLS privilege snapshot is missing; rollback refused to invent grants';
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM public.gridiron_rls_privilege_snapshot) THEN
+  IF NOT EXISTS (SELECT 1 FROM public.gridiron_rls_policy_snapshot)
+     AND NOT EXISTS (SELECT 1 FROM public.gridiron_rls_privilege_snapshot) THEN
     RAISE EXCEPTION 'gridiron RLS privilege snapshot is missing; rollback refused to invent grants';
   END IF;
 END $$;
@@ -24,6 +25,7 @@ DECLARE
   target text;
   col text;
   snap record;
+  pol record;
   role_list text;
   role_name text;
   fn text;
@@ -41,14 +43,48 @@ BEGIN
     LOOP
       EXECUTE format('REVOKE SELECT (%I), INSERT (%I), UPDATE (%I), REFERENCES (%I) ON TABLE public.%I FROM PUBLIC, anon, authenticated', col, col, col, col, target);
     END LOOP;
+  END LOOP;
 
-    FOR snap IN
-      SELECT DISTINCT policyname
+  FOREACH target IN ARRAY ARRAY['athlete_profiles', 'college_coaches', 'program_directory', 'coaching_staff', 'users']
+  LOOP
+    IF to_regclass('public.' || target) IS NULL THEN
+      CONTINUE;
+    END IF;
+    FOR pol IN
+      SELECT policyname
       FROM pg_policies
       WHERE schemaname = 'public' AND tablename = target
     LOOP
-      EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', snap.policyname, target);
+      EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', pol.policyname, target);
     END LOOP;
+  END LOOP;
+
+  FOR snap IN
+    SELECT DISTINCT tablename
+    FROM public.gridiron_rls_policy_snapshot
+  LOOP
+    IF to_regclass('public.' || snap.tablename) IS NULL THEN
+      CONTINUE;
+    END IF;
+    FOR pol IN
+      SELECT policyname
+      FROM pg_policies
+      WHERE schemaname = 'public' AND tablename = snap.tablename
+    LOOP
+      EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', pol.policyname, snap.tablename);
+    END LOOP;
+  END LOOP;
+
+  FOR snap IN
+    SELECT tablename, policyname
+    FROM pg_policies
+    WHERE schemaname = 'public'
+      AND (
+        coalesce(qual, '') LIKE '%users_own_authorization%'
+        OR coalesce(with_check, '') LIKE '%users_own_authorization%'
+      )
+  LOOP
+    EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', snap.policyname, snap.tablename);
   END LOOP;
 
   FOR snap IN
@@ -103,6 +139,12 @@ BEGIN
       SELECT proname, definition
       FROM public.gridiron_rls_function_snapshot
     LOOP
+      IF snap.definition !~* '^[[:space:]]*CREATE([[:space:]]+OR[[:space:]]+REPLACE)?[[:space:]]+FUNCTION[[:space:]]' THEN
+        RAISE EXCEPTION 'rollback refused a snapshot function definition that is not a function restore';
+      END IF;
+      IF snap.definition ~* '(DROP[[:space:]]+TABLE|GRANT[[:space:]]|REVOKE[[:space:]]|ALTER[[:space:]]+TABLE)' THEN
+        RAISE EXCEPTION 'rollback refused a snapshot function definition that is not a function restore';
+      END IF;
       EXECUTE snap.definition;
     END LOOP;
   END IF;
@@ -162,6 +204,9 @@ BEGIN
       SELECT tgname, definition
       FROM public.gridiron_rls_trigger_snapshot
     LOOP
+      IF snap.definition !~* '^[[:space:]]*CREATE([[:space:]]+CONSTRAINT)?[[:space:]]+TRIGGER[[:space:]]' THEN
+        RAISE EXCEPTION 'rollback refused a snapshot trigger definition that is not a trigger restore';
+      END IF;
       EXECUTE snap.definition;
     END LOOP;
   END IF;

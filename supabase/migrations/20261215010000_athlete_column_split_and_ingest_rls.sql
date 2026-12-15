@@ -1,3 +1,5 @@
+BEGIN;
+
 -- =============================================================================
 -- Gridiron Gateway — public scouting columns vs private academics/contact
 -- Forward-only and idempotent. Do not apply to a live project from this PR.
@@ -85,7 +87,13 @@ BEGIN
     SELECT tablename, policyname, permissive, roles, cmd, qual, with_check
     FROM pg_policies
     WHERE schemaname = 'public'
-      AND tablename IN ('athlete_profiles', 'college_coaches', 'program_directory', 'coaching_staff', 'users');
+      AND (
+        tablename IN ('athlete_profiles', 'college_coaches', 'program_directory', 'coaching_staff', 'users')
+        OR coalesce(qual, '') ~* '(^|[^a-z0-9_])users([^a-z0-9_]|$)'
+        OR coalesce(with_check, '') ~* '(^|[^a-z0-9_])users([^a-z0-9_]|$)'
+        OR coalesce(qual, '') ~ '\.role'
+        OR coalesce(with_check, '') ~ '\.role'
+      );
 
     IF (SELECT count(*) FROM public.gridiron_rls_privilege_snapshot WHERE column_name = '')
        <> (
@@ -100,7 +108,13 @@ BEGIN
        <> (
          SELECT count(*) FROM pg_policies
          WHERE schemaname = 'public'
-           AND tablename IN ('athlete_profiles', 'college_coaches', 'program_directory', 'coaching_staff', 'users')
+           AND (
+             tablename IN ('athlete_profiles', 'college_coaches', 'program_directory', 'coaching_staff', 'users')
+             OR coalesce(qual, '') ~* '(^|[^a-z0-9_])users([^a-z0-9_]|$)'
+             OR coalesce(with_check, '') ~* '(^|[^a-z0-9_])users([^a-z0-9_]|$)'
+             OR coalesce(qual, '') ~ '\.role'
+             OR coalesce(with_check, '') ~ '\.role'
+           )
        ) THEN
       RAISE EXCEPTION 'policy snapshot does not match live policies';
     END IF;
@@ -881,6 +895,8 @@ BEGIN
         has_id boolean;
         has_user_id boolean;
         has_athlete_pk boolean;
+        flipped integer := 0;
+        changed integer := 0;
       BEGIN
         PERFORM set_config('gridiron.consent_write', 'on', true);
         SELECT EXISTS (
@@ -897,12 +913,21 @@ BEGIN
         ) INTO has_athlete_pk;
         IF has_id THEN
           UPDATE public.athlete_profiles SET contact_authorized = TRUE WHERE id::text = NEW.athlete_id;
+          GET DIAGNOSTICS changed = ROW_COUNT;
+          flipped := flipped + changed;
         END IF;
         IF has_user_id THEN
           UPDATE public.athlete_profiles SET contact_authorized = TRUE WHERE user_id::text = NEW.athlete_id;
+          GET DIAGNOSTICS changed = ROW_COUNT;
+          flipped := flipped + changed;
         END IF;
         IF has_athlete_pk THEN
           UPDATE public.athlete_profiles SET contact_authorized = TRUE WHERE athlete_id::text = NEW.athlete_id;
+          GET DIAGNOSTICS changed = ROW_COUNT;
+          flipped := flipped + changed;
+        END IF;
+        IF flipped < 1 THEN
+          RAISE EXCEPTION 'parental consent flip matched no athlete profile';
         END IF;
         RETURN NEW;
       END;
@@ -917,6 +942,9 @@ BEGIN
     SECURITY DEFINER
     SET search_path = public, pg_temp
     AS $body$
+    DECLARE
+      flipped integer := 0;
+      changed integer := 0;
     BEGIN
       IF auth.uid() IS NULL OR target_athlete IS DISTINCT FROM auth.uid()::text THEN
         RAISE EXCEPTION 'contact authorization revoke requires the athlete session'
@@ -930,6 +958,8 @@ BEGIN
         UPDATE public.athlete_profiles
         SET contact_authorized = FALSE
         WHERE user_id::text = target_athlete;
+        GET DIAGNOSTICS changed = ROW_COUNT;
+        flipped := flipped + changed;
       END IF;
       IF EXISTS (
         SELECT 1 FROM information_schema.columns
@@ -938,6 +968,11 @@ BEGIN
         UPDATE public.athlete_profiles
         SET contact_authorized = FALSE
         WHERE athlete_id::text = target_athlete;
+        GET DIAGNOSTICS changed = ROW_COUNT;
+        flipped := flipped + changed;
+      END IF;
+      IF flipped < 1 THEN
+        RAISE EXCEPTION 'contact authorization revoke matched no athlete profile';
       END IF;
     END;
     $body$
@@ -1045,11 +1080,43 @@ IMMUTABLE
 AS $$
 DECLARE
   rewritten text := expr;
+  alias_name text;
+  alias_match text[];
 BEGIN
   IF rewritten IS NULL THEN
     RETURN NULL;
   END IF;
-  rewritten := regexp_replace(rewritten, 'FROM[[:space:]]+(public\.)?users([[:space:]]+(AS[[:space:]]+)?[a-zA-Z_][a-zA-Z0-9_]*)?', 'FROM public.users_own_authorization() caller', 'gi');
+
+  LOOP
+    alias_match := regexp_match(
+      rewritten,
+      'FROM[[:space:]]+(?:public\.)?users[[:space:]]+(?:AS[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)',
+      'i'
+    );
+    EXIT WHEN alias_match IS NULL;
+    alias_name := alias_match[1];
+    IF lower(alias_name) = ANY (ARRAY[
+      'where', 'join', 'on', 'left', 'right', 'inner', 'outer', 'full', 'cross',
+      'group', 'order', 'limit', 'using', 'set', 'returning', 'and', 'or', 'as'
+    ]) THEN
+      EXIT;
+    END IF;
+    rewritten := regexp_replace(
+      rewritten,
+      'FROM[[:space:]]+(?:public\.)?users[[:space:]]+(?:AS[[:space:]]+)?' || alias_name || '\M',
+      'FROM public.users_own_authorization() caller',
+      'gi'
+    );
+    rewritten := regexp_replace(rewritten, '\m' || alias_name || '\.id\M', 'auth.uid()', 'gi');
+    rewritten := regexp_replace(rewritten, '\m' || alias_name || '\.role(::[a-zA-Z0-9_]+)?', 'caller.role', 'gi');
+  END LOOP;
+
+  rewritten := regexp_replace(
+    rewritten,
+    'FROM[[:space:]]+(?:public\.)?users(?=[[:space:]]|$|\))',
+    'FROM public.users_own_authorization() caller',
+    'gi'
+  );
   rewritten := regexp_replace(rewritten, '\([[:space:]]*users(_[0-9]+)?\.id[[:space:]]*=[[:space:]]*auth\.uid\(\)[[:space:]]*\)', 'TRUE', 'gi');
   rewritten := regexp_replace(rewritten, 'users(_[0-9]+)?\.id[[:space:]]*=[[:space:]]*auth\.uid\(\)', 'TRUE', 'gi');
   rewritten := regexp_replace(rewritten, '\([[:space:]]*users(_[0-9]+)?\.role(::[a-zA-Z0-9_]+)?[[:space:]]*\)', 'caller.role', 'gi');
@@ -1058,6 +1125,12 @@ BEGIN
     rewritten,
     'caller\.role([[:space:]]*(=|<>|!=)[[:space:]]*\(?)(''[^'']*''::[a-zA-Z_][a-zA-Z0-9_]*)',
     'caller.role\1(\3)::text',
+    'gi'
+  );
+  rewritten := regexp_replace(
+    rewritten,
+    '''([^'']*)''::user_role',
+    '''\1''::text',
     'gi'
   );
   RETURN rewritten;
@@ -1082,10 +1155,28 @@ BEGIN
       AND (
         coalesce(qual, '') ~ 'users(_[0-9]+)?\.role'
         OR coalesce(with_check, '') ~ 'users(_[0-9]+)?\.role'
+        OR coalesce(qual, '') ~* 'FROM[[:space:]]+(public\.)?users([^a-z0-9_]|$)'
+        OR coalesce(with_check, '') ~* 'FROM[[:space:]]+(public\.)?users([^a-z0-9_]|$)'
+        OR coalesce(qual, '') ~ '\.role[[:space:]]*(=|<>|!=|IN|in)'
+        OR coalesce(with_check, '') ~ '\.role[[:space:]]*(=|<>|!=|IN|in)'
       )
   LOOP
+    IF pol.roles IS NULL
+       OR cardinality(pol.roles) = 0
+       OR EXISTS (
+         SELECT 1 FROM unnest(pol.roles) AS role_name
+         WHERE role_name IN ('public', 'PUBLIC', '-')
+       ) THEN
+      RAISE EXCEPTION 'rewritten users.role policy % on % is TO PUBLIC and cannot execute users_own_authorization', pol.policyname, pol.tablename;
+    END IF;
     new_qual := public.gridiron_rewrite_users_role_expr(pol.qual);
     new_check := public.gridiron_rewrite_users_role_expr(pol.with_check);
+    IF coalesce(new_qual, '') ~ 'users(_[0-9]+)?\.role'
+       OR coalesce(new_check, '') ~ 'users(_[0-9]+)?\.role'
+       OR coalesce(new_qual, '') ~* 'FROM[[:space:]]+(public\.)?users([^a-z0-9_]|$)'
+       OR coalesce(new_check, '') ~* 'FROM[[:space:]]+(public\.)?users([^a-z0-9_]|$)' THEN
+      RAISE EXCEPTION 'users.role rewrite left a users reference on policy %', pol.policyname;
+    END IF;
     EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', pol.policyname, pol.tablename);
     EXECUTE format(
       'CREATE POLICY %I ON public.%I AS %s FOR %s TO %s%s%s',
@@ -1170,8 +1261,30 @@ END $$;
 
 DO $$
 BEGIN
+  IF to_regclass('public.users') IS NOT NULL
+     AND to_regprocedure('public.users_own_authorization()') IS NULL THEN
+    RAISE EXCEPTION 'users_own_authorization missing; apply marker left incomplete';
+  END IF;
+  IF to_regclass('public.athlete_profiles') IS NOT NULL
+     AND to_regprocedure('public.athlete_assert_self(text)') IS NULL THEN
+    RAISE EXCEPTION 'athlete_assert_self missing; apply marker left incomplete';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_policies
+    WHERE schemaname = 'public'
+      AND (
+        coalesce(qual, '') ~ 'users(_[0-9]+)?\.role'
+        OR coalesce(with_check, '') ~ 'users(_[0-9]+)?\.role'
+        OR coalesce(qual, '') ~* 'FROM[[:space:]]+(public\.)?users([^a-z0-9_]|$)'
+        OR coalesce(with_check, '') ~* 'FROM[[:space:]]+(public\.)?users([^a-z0-9_]|$)'
+      )
+  ) THEN
+    RAISE EXCEPTION 'users.role policy was not rewritten; apply marker left incomplete';
+  END IF;
   UPDATE public.gridiron_rls_apply_state SET applied = true;
 END $$;
+
+COMMIT;
 
 -- Rollback notes (operator only, after a completed apply; do not apply this migration live from the PR):
 -- Merging does not apply. The next `supabase db push` does.
