@@ -1,9 +1,11 @@
 /**
- * Static RLS policy gate. Does not connect to Postgres.
- * Parses grant allowlists so a private column added to an ARRAY fails the gate.
+ * RLS policy gate. Parses grant allowlists, then executes the migration and
+ * rollback against throwaway lean and composite Postgres databases.
  * Run: npx tsx src/rlsPolicyTestSuite.ts
  */
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -131,7 +133,16 @@ check(
     rollback.includes('CREATE POLICY "college_coaches_public_read"') &&
     !/\bDROP\s+TABLE\b/i.test(rollback),
 );
-check("migration does not silently skip a missing control", !sql.includes("skipping") && sql.includes("refusing to skip"));
+check(
+  "missing optional relations defer with NOTICE and do not abort the file",
+  sql.includes("RAISE NOTICE") &&
+    sql.includes("college_coaches absent on this schema; contact column split deferred") &&
+    sql.includes("athlete_profiles academic columns absent on this schema; owner academic function deferred") &&
+    sql.includes("program_directory absent on this schema; directory RLS deferred") &&
+    sql.includes("coaching_staff absent on this schema; staff RLS deferred") &&
+    sql.includes("users absent on this schema; PII and role lock deferred") &&
+    !sql.includes("refusing to skip"),
+);
 check(
   "college_coaches public read policy is created and asserted",
   sql.includes("CREATE POLICY college_coaches_public_read") && sql.includes("college_coaches_public_read policy was not created"),
@@ -173,6 +184,248 @@ check(
   !/\bemail\b/.test(coachSelectList) && !/\boffice_phone\b/.test(coachSelectList),
   coachSelectList,
 );
+
+const BIN_CANDIDATES = [
+  "/usr/lib/postgresql/16/bin",
+  "/usr/lib/postgresql/15/bin",
+  "/usr/lib/postgresql/17/bin",
+];
+
+function postgresBin(name: string): string {
+  for (const dir of BIN_CANDIDATES) {
+    const candidate = path.join(dir, name);
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  const which = spawnSync("bash", ["-lc", `command -v ${name}`], { encoding: "utf8" });
+  const found = (which.stdout ?? "").trim();
+  if (found.length > 0 && fs.existsSync(found)) return found;
+  return "";
+}
+
+function runPsql(psql: string, port: string, database: string, sqlText: string, user = os.userInfo().username): { status: number; output: string } {
+  const result = spawnSync(
+    psql,
+    ["-h", "127.0.0.1", "-p", port, "-U", user, "-d", database, "-v", "ON_ERROR_STOP=1", "-X", "-q", "-t", "-A"],
+    { encoding: "utf8", input: sqlText },
+  );
+  return { status: result.status ?? 1, output: `${result.stdout ?? ""}${result.stderr ?? ""}` };
+}
+
+function bootstrap(psql: string, port: string, database: string): void {
+  const boot = runPsql(
+    psql,
+    port,
+    database,
+    `
+    DO $$ BEGIN CREATE ROLE anon NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+    DO $$ BEGIN CREATE ROLE authenticated NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+    CREATE SCHEMA IF NOT EXISTS auth;
+    CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT NULL::uuid $$;
+    `,
+  );
+  if (boot.status !== 0) {
+    check("throwaway Postgres bootstrap", false, boot.output);
+  } else {
+    check("throwaway Postgres bootstrap", true);
+  }
+}
+
+const LEAN_SEED = `
+GRANT SELECT ON TABLE public.schools, public.college_coaches, public.athlete_profiles TO anon, authenticated;
+INSERT INTO public.schools (school_id, institution_name, tier)
+VALUES ('cfbd-fixture', 'Fixture Program', 'FCS');
+INSERT INTO public.college_coaches (school_id, full_name, title, email, office_phone)
+VALUES ('cfbd-fixture', 'Fixture Coach', 'Head Coach', NULL, NULL);
+INSERT INTO public.athlete_profiles (athlete_id, first_name, last_name, grad_year, primary_position, star_rating)
+VALUES ('ath-fixture', 'Fixture', 'Athlete', 2027, 'QB', 3);
+`;
+
+const COMPOSITE_DDL = `
+CREATE TYPE division_tier_enum AS ENUM ('FBS_POWER_4', 'FBS_GROUP_OF_5', 'FCS', 'D2', 'D3', 'NAIA', 'JUCO', 'PREP');
+CREATE TYPE program_data_source AS ENUM ('cfbd_api', 'sidearm_scrape', 'csv_bulk', 'manual');
+CREATE TYPE coach_staff_role AS ENUM ('Head Coach', 'Offensive Coordinator', 'Defensive Coordinator', 'Position Coach', 'Recruiting Coordinator', 'Other');
+CREATE TABLE schools (
+  school_id VARCHAR(100) PRIMARY KEY,
+  institution_name VARCHAR(255) NOT NULL,
+  tier division_tier_enum NOT NULL
+);
+CREATE TABLE college_coaches (
+  coach_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  school_id VARCHAR(100) NOT NULL REFERENCES schools(school_id) ON DELETE CASCADE,
+  full_name VARCHAR(255) NOT NULL,
+  title VARCHAR(255) NOT NULL,
+  email VARCHAR(255),
+  office_phone VARCHAR(50),
+  twitter_handle VARCHAR(100),
+  source_url VARCHAR(500),
+  last_verified_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE users (
+  id UUID PRIMARY KEY,
+  role TEXT NOT NULL,
+  guardian_id UUID,
+  first_name TEXT NOT NULL,
+  last_name TEXT NOT NULL,
+  email TEXT UNIQUE NOT NULL,
+  phone TEXT,
+  date_of_birth DATE,
+  created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+  updated_at TIMESTAMPTZ DEFAULT NOW() NOT NULL
+);
+CREATE TABLE athlete_profiles (
+  user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  primary_position TEXT,
+  grad_class INTEGER,
+  ncaa_eligibility_id TEXT,
+  cumulative_gpa NUMERIC(3,2),
+  core_ncaa_gpa NUMERIC(3,2),
+  sat_score INTEGER,
+  act_score INTEGER,
+  star_rating INTEGER DEFAULT 0,
+  contact_authorized BOOLEAN NOT NULL DEFAULT FALSE
+);
+CREATE TABLE program_directory (
+  id TEXT PRIMARY KEY,
+  cfbd_id INTEGER UNIQUE,
+  institution_name TEXT NOT NULL,
+  classification TEXT NOT NULL,
+  data_source program_data_source NOT NULL,
+  last_synced_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE coaching_staff (
+  id TEXT PRIMARY KEY,
+  program_id TEXT NOT NULL REFERENCES program_directory(id) ON DELETE CASCADE,
+  full_name TEXT NOT NULL,
+  title TEXT NOT NULL,
+  role_category coach_staff_role NOT NULL DEFAULT 'Other',
+  email TEXT,
+  phone TEXT,
+  twitter_handle TEXT,
+  staff_page_url TEXT NOT NULL,
+  source program_data_source NOT NULL,
+  last_verified_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  is_active BOOLEAN NOT NULL DEFAULT TRUE
+);
+GRANT SELECT ON TABLE public.schools, public.college_coaches, public.athlete_profiles, public.users, public.program_directory, public.coaching_staff TO anon, authenticated;
+INSERT INTO public.schools (school_id, institution_name, tier) VALUES ('cfbd-fixture', 'Fixture Program', 'FCS');
+INSERT INTO public.college_coaches (school_id, full_name, title) VALUES ('cfbd-fixture', 'Fixture Coach', 'Head Coach');
+INSERT INTO public.users (id, role, first_name, last_name, email, phone, date_of_birth)
+VALUES ('11111111-1111-1111-1111-111111111111', 'ATHLETE', 'Fixture', 'Athlete', 'fixture@example.invalid', NULL, NULL);
+INSERT INTO public.athlete_profiles (user_id, primary_position, grad_class, sat_score, contact_authorized)
+VALUES ('11111111-1111-1111-1111-111111111111', 'QB', 2027, 1200, FALSE);
+INSERT INTO public.program_directory (id, institution_name, classification, data_source)
+VALUES ('prog-fixture', 'Fixture Program', 'fcs', 'cfbd_api');
+INSERT INTO public.coaching_staff (id, program_id, full_name, title, staff_page_url, source, is_active)
+VALUES ('staff-fixture', 'prog-fixture', 'Fixture Coach', 'Head Coach', 'https://example.invalid/staff', 'sidearm_scrape', TRUE);
+`;
+
+function assertDenied(psql: string, port: string, database: string, label: string, query: string): void {
+  const result = runPsql(psql, port, database, `SET ROLE anon; ${query}`);
+  check(label, result.status !== 0, result.output.trim());
+}
+
+function assertAllowed(psql: string, port: string, database: string, label: string, query: string): void {
+  const result = runPsql(psql, port, database, `SET ROLE anon; ${query}`);
+  check(label, result.status === 0, result.output.trim());
+}
+
+function executeShapes(): void {
+  const initdb = postgresBin("initdb");
+  const pgCtl = postgresBin("pg_ctl");
+  const psql = postgresBin("psql");
+  check("throwaway Postgres binaries are present", initdb.length > 0 && pgCtl.length > 0 && psql.length > 0, `${initdb} ${pgCtl} ${psql}`);
+  if (initdb.length === 0 || pgCtl.length === 0 || psql.length === 0) return;
+
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "gg-rls-pg-"));
+  const port = "55433";
+  const migration = fs.readFileSync(migrationPath, "utf8");
+  const rollbackSql = fs.readFileSync(rollbackPath, "utf8");
+  const leanSchema = fs.readFileSync(path.join(root, "schema.production.sql"), "utf8");
+  try {
+    const initialized = spawnSync(initdb, ["-D", dataDir, "--auth=trust", "--no-locale", "--encoding=UTF8"], { encoding: "utf8" });
+    check("throwaway cluster initdb", initialized.status === 0, `${initialized.stdout ?? ""}${initialized.stderr ?? ""}`);
+    if (initialized.status !== 0) return;
+    const logFile = path.join(dataDir, "postgres.log");
+    const started = spawnSync(
+      pgCtl,
+      ["-D", dataDir, "-l", logFile, "-o", `-p ${port} -k /tmp -c listen_addresses=127.0.0.1`, "-w", "start"],
+      { encoding: "utf8", stdio: "ignore" },
+    );
+    const ready = spawnSync(postgresBin("pg_isready"), ["-h", "127.0.0.1", "-p", port], { encoding: "utf8" });
+    const startLog = fs.existsSync(logFile) ? fs.readFileSync(logFile, "utf8") : "";
+    check("throwaway cluster started", started.status === 0 && ready.status === 0, startLog);
+
+    const leanDb = runPsql(psql, port, "postgres", "CREATE DATABASE gg_rls_lean;");
+    check("lean database created", leanDb.status === 0, leanDb.output);
+    bootstrap(psql, port, "gg_rls_lean");
+    const leanApplySchema = runPsql(psql, port, "gg_rls_lean", leanSchema);
+    check("lean production schema applied", leanApplySchema.status === 0, leanApplySchema.output);
+    const leanSeed = runPsql(psql, port, "gg_rls_lean", LEAN_SEED);
+    check("lean fixture seeded", leanSeed.status === 0, leanSeed.output);
+    const leanMigration = runPsql(psql, port, "gg_rls_lean", migration);
+    check("lean schema migration completes", leanMigration.status === 0, leanMigration.output);
+    const leanPolicy = runPsql(
+      psql,
+      port,
+      "gg_rls_lean",
+      "SELECT count(*) FROM pg_policies WHERE tablename = 'college_coaches' AND policyname = 'college_coaches_public_read';",
+    );
+    check("lean schema creates college_coaches read policy", leanPolicy.output.trim() === "1", leanPolicy.output.trim());
+    assertDenied(psql, port, "gg_rls_lean", "lean anon cannot select college_coaches.email", "SELECT email FROM public.college_coaches;");
+    assertDenied(psql, port, "gg_rls_lean", "lean anon cannot select college_coaches.office_phone", "SELECT office_phone FROM public.college_coaches;");
+    assertAllowed(psql, port, "gg_rls_lean", "lean anon can select college_coaches.full_name", "SELECT full_name FROM public.college_coaches;");
+    assertAllowed(psql, port, "gg_rls_lean", "lean anon can select athlete scouting name", "SELECT first_name FROM public.athlete_profiles;");
+    const leanRollback = runPsql(psql, port, "gg_rls_lean", rollbackSql);
+    check("lean schema rollback completes", leanRollback.status === 0, leanRollback.output);
+    const leanTrigger = runPsql(
+      psql,
+      port,
+      "gg_rls_lean",
+      "SELECT count(*) FROM pg_trigger WHERE tgname = 'trg_guard_contact_authorized_insert';",
+    );
+    check("lean rollback leaves no contact insert trigger", leanTrigger.output.trim() === "0", leanTrigger.output.trim());
+
+    const compositeDb = runPsql(psql, port, "postgres", "CREATE DATABASE gg_rls_composite;");
+    check("composite database created", compositeDb.status === 0, compositeDb.output);
+    bootstrap(psql, port, "gg_rls_composite");
+    const compositeSchema = runPsql(psql, port, "gg_rls_composite", COMPOSITE_DDL);
+    check("composite schema applied", compositeSchema.status === 0, compositeSchema.output);
+    const compositeMigration = runPsql(psql, port, "gg_rls_composite", migration);
+    check("composite schema migration completes", compositeMigration.status === 0, compositeMigration.output);
+    assertDenied(psql, port, "gg_rls_composite", "composite anon cannot select users.email", "SELECT email FROM public.users;");
+    assertDenied(psql, port, "gg_rls_composite", "composite anon cannot select coaching_staff.email", "SELECT email FROM public.coaching_staff;");
+    assertDenied(psql, port, "gg_rls_composite", "composite anon cannot select athlete sat_score", "SELECT sat_score FROM public.athlete_profiles;");
+    assertAllowed(psql, port, "gg_rls_composite", "composite anon can select coaching staff name", "SELECT full_name FROM public.coaching_staff;");
+    const contactInsert = runPsql(
+      psql,
+      port,
+      "gg_rls_composite",
+      `INSERT INTO public.users (id, role, first_name, last_name, email)
+       VALUES ('22222222-2222-2222-2222-222222222222', 'ATHLETE', 'Second', 'Athlete', 'second@example.invalid');
+       INSERT INTO public.athlete_profiles (user_id, contact_authorized)
+       VALUES ('22222222-2222-2222-2222-222222222222', TRUE);`,
+    );
+    check(
+      "composite insert cannot set contact_authorized",
+      contactInsert.status !== 0 && contactInsert.output.includes("contact_authorized cannot be set on insert"),
+      contactInsert.output.trim(),
+    );
+    const compositeRollback = runPsql(psql, port, "gg_rls_composite", rollbackSql);
+    check("composite schema rollback completes", compositeRollback.status === 0, compositeRollback.output);
+    const compositePolicy = runPsql(
+      psql,
+      port,
+      "gg_rls_composite",
+      `SELECT count(*) FROM pg_policies WHERE tablename = 'users' AND policyname = 'Users can view public user profiles';`,
+    );
+    check("composite rollback restores users public read policy", compositePolicy.output.trim() === "1", compositePolicy.output.trim());
+  } finally {
+    spawnSync(pgCtl, ["-D", dataDir, "-m", "fast", "stop"], { encoding: "utf8", stdio: "ignore" });
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+}
+
+executeShapes();
 
 if (failures > 0) {
   console.error(`rls policy suite failed: ${failures}`);

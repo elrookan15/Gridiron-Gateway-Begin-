@@ -83,13 +83,19 @@ jobs:
           npm ci --prefix packages/ncaa-recruiting-auditor
           npm run test:ncaa-auditor-asp
 
+      - name: Throwaway Postgres for RLS SQL Gate
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql postgresql-contrib
+          test -x /usr/lib/postgresql/*/bin/initdb
+
       - name: CI Orphan Suite Execution Gate
         run: npm run test:ci-orphans
 
       - name: No Retired Host Pin Gate
         run: npm run test:no-host-pin
 
-      - name: RLS Policy Static Gate
+      - name: RLS Policy Executed SQL Gate
         run: npm run test:rls-policy
 
       - name: Production Bundle Verification

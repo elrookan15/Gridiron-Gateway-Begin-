@@ -16,6 +16,7 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 | 2026-12-15 | Strict TypeScript and orphan CI gates | other | qa | Active |
 | 2026-12-15 | Retired host references removed; deploy target TBD | other | devops | Active |
 | 2026-12-15 | athlete_profiles public read exposed academics; ingest tables lacked RLS gate | supabase-rls | security | Active |
+| 2026-12-15 | RLS migration aborted on the lean production shape before college_coaches protection | supabase-rls | security | Active |
 
 ## Entries
 
@@ -171,4 +172,20 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Regression Guard: `test:rls-policy`.
 - Residual Risk: Migration not applied. Trigger behavior on Postgres remains UNVERIFIED. Table owner can still disable triggers.
 - Recurrence Count: 1
+- Status: Superseded
+
+## [2026-12-15] RLS migration aborted on the lean production shape before college_coaches protection
+
+- Category: supabase-rls
+- Persona: security
+- File(s): `supabase/migrations/20261215010000_athlete_column_split_and_ingest_rls.sql`, `supabase/rollbacks/20261215010000_athlete_column_split_and_ingest_rls.rollback.sql`, `src/rlsPolicyTestSuite.ts`, `.github/workflows/ci.yml`
+- Root Cause: The round-2 fail-closed migration raised when academic, COPPA, directory, staff, or users relations were absent. The canonical production shape in `schema.production.sql` has lean `athlete_profiles` and `college_coaches`, and it lacks those composite relations, so apply aborted before the `college_coaches` email and office_phone split.
+- Patch: Missing optional relations and columns emit NOTICE and return from that block only. Later REVOKEs are guarded. `college_coaches` protection still runs when that table exists. Rollback drops policies only when the relation exists. The gate starts a throwaway Postgres cluster, applies the lean and composite shapes, asserts anon cannot read coach email or office phone, and rehearses rollback. CI installs Postgres before that gate.
+- Red Test: Lean production apply of the pre-patch migration exited 3 with `athlete_profiles academic columns missing; refusing to skip owner academic function`. `college_coaches` policy count was 0.
+- Green Test: `npx tsx src/rlsPolicyTestSuite.ts` passed both shapes and both rollbacks. `npm run test:pre-commit` exited 0.
+- Regression Guard: `test:rls-policy` executes the SQL. The orphan gate reruns that suite when the file is present.
+- Residual Risk: Migration not applied live. Live Supabase grants and existing policies are UNVERIFIED. Table owner can still disable triggers. Column grants removed by the migration are not restored by rollback.
+- Recurrence Count: 1
 - Status: Active
+- Audit: 2026-12-15, Jonathan approved round-3 fixes. Do not merge and do not apply live.
+

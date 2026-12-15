@@ -36,7 +36,8 @@ DECLARE
   col text;
 BEGIN
   IF to_regclass('public.athlete_profiles') IS NULL THEN
-    RAISE EXCEPTION 'athlete_profiles missing; refusing to skip column split';
+    RAISE NOTICE 'athlete_profiles absent on this schema; column split deferred';
+    RETURN;
   END IF;
 
   EXECUTE 'ALTER TABLE public.athlete_profiles ENABLE ROW LEVEL SECURITY';
@@ -62,7 +63,7 @@ BEGIN
     AND column_name = ANY (scouting_columns);
 
   IF array_length(present, 1) IS NULL THEN
-    RAISE EXCEPTION 'athlete_profiles has no known scouting columns';
+    RAISE NOTICE 'athlete_profiles has no known scouting columns; select stays revoked';
   ELSE
     SELECT string_agg(format('%I', column_name), ', ')
       INTO grant_list
@@ -86,7 +87,8 @@ END $$;
 DO $$
 BEGIN
   IF to_regclass('public.athlete_profiles') IS NULL THEN
-    RAISE EXCEPTION 'athlete_profiles missing; refusing to skip academic function';
+    RAISE NOTICE 'athlete_profiles absent on this schema; academic function deferred';
+    RETURN;
   END IF;
   IF (
     SELECT count(*) FROM information_schema.columns
@@ -101,7 +103,8 @@ BEGIN
         'act_score'
       )
   ) <> 6 THEN
-    RAISE EXCEPTION 'athlete_profiles academic columns missing; refusing to skip owner academic function';
+    RAISE NOTICE 'athlete_profiles academic columns absent on this schema; owner academic function deferred';
+    RETURN;
   END IF;
 
   EXECUTE $fn$
@@ -137,7 +140,8 @@ END $$;
 DO $$
 BEGIN
   IF to_regclass('public.athlete_profiles') IS NULL THEN
-    RAISE EXCEPTION 'athlete_profiles missing; refusing to skip COPPA update guard';
+    RAISE NOTICE 'athlete_profiles absent on this schema; COPPA update guard deferred';
+    RETURN;
   END IF;
   IF NOT EXISTS (
     SELECT 1
@@ -146,7 +150,8 @@ BEGIN
       AND table_name = 'athlete_profiles'
       AND column_name = 'contact_authorized'
   ) THEN
-    RAISE EXCEPTION 'contact_authorized missing; refusing to skip COPPA update guard';
+    RAISE NOTICE 'contact_authorized absent on this schema; COPPA update guard deferred';
+    RETURN;
   END IF;
 
   EXECUTE 'REVOKE UPDATE (contact_authorized) ON TABLE public.athlete_profiles FROM PUBLIC, anon, authenticated';
@@ -201,7 +206,8 @@ DECLARE
   col text;
 BEGIN
   IF to_regclass('public.program_directory') IS NULL THEN
-    RAISE EXCEPTION 'program_directory missing; refusing to skip RLS';
+    RAISE NOTICE 'program_directory absent on this schema; directory RLS deferred';
+    RETURN;
   END IF;
 
   EXECUTE 'ALTER TABLE public.program_directory ENABLE ROW LEVEL SECURITY';
@@ -265,7 +271,8 @@ DECLARE
   col text;
 BEGIN
   IF to_regclass('public.coaching_staff') IS NULL THEN
-    RAISE EXCEPTION 'coaching_staff missing; refusing to skip RLS';
+    RAISE NOTICE 'coaching_staff absent on this schema; staff RLS deferred';
+    RETURN;
   END IF;
 
   EXECUTE 'ALTER TABLE public.coaching_staff ENABLE ROW LEVEL SECURITY';
@@ -301,13 +308,20 @@ BEGIN
   END IF;
 
   EXECUTE 'DROP POLICY IF EXISTS coaching_staff_public_read ON public.coaching_staff';
-  EXECUTE $pol$
-    CREATE POLICY coaching_staff_public_read
-      ON public.coaching_staff
-      FOR SELECT
-      TO anon, authenticated
-      USING (is_active = true)
-  $pol$;
+  IF EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'coaching_staff' AND column_name = 'is_active'
+  ) THEN
+    EXECUTE $pol$
+      CREATE POLICY coaching_staff_public_read
+        ON public.coaching_staff
+        FOR SELECT
+        TO anon, authenticated
+        USING (is_active = true)
+    $pol$;
+  ELSE
+    RAISE NOTICE 'coaching_staff.is_active absent on this schema; staff read policy deferred';
+  END IF;
 END $$;
 
 DO $$
@@ -326,7 +340,8 @@ DECLARE
   col text;
 BEGIN
   IF to_regclass('public.college_coaches') IS NULL THEN
-    RAISE EXCEPTION 'college_coaches missing; refusing to skip contact column split';
+    RAISE NOTICE 'college_coaches absent on this schema; contact column split deferred';
+    RETURN;
   END IF;
 
   EXECUTE 'ALTER TABLE public.college_coaches ENABLE ROW LEVEL SECURITY';
@@ -383,9 +398,15 @@ END $$;
 
 DO $$
 BEGIN
-  EXECUTE 'REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE public.athlete_profiles FROM PUBLIC, anon, authenticated';
-  EXECUTE 'REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE public.program_directory FROM PUBLIC, anon, authenticated';
-  EXECUTE 'REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE public.coaching_staff FROM PUBLIC, anon, authenticated';
+  IF to_regclass('public.athlete_profiles') IS NOT NULL THEN
+    EXECUTE 'REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE public.athlete_profiles FROM PUBLIC, anon, authenticated';
+  END IF;
+  IF to_regclass('public.program_directory') IS NOT NULL THEN
+    EXECUTE 'REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE public.program_directory FROM PUBLIC, anon, authenticated';
+  END IF;
+  IF to_regclass('public.coaching_staff') IS NOT NULL THEN
+    EXECUTE 'REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE public.coaching_staff FROM PUBLIC, anon, authenticated';
+  END IF;
 
   EXECUTE $fn$
     CREATE OR REPLACE FUNCTION public.fn_guard_contact_authorized_insert()
@@ -402,15 +423,24 @@ BEGIN
     END;
     $body$
   $fn$;
-  EXECUTE 'REVOKE ALL ON FUNCTION public.fn_guard_contact_authorized() FROM PUBLIC, anon, authenticated';
+  IF to_regprocedure('public.fn_guard_contact_authorized()') IS NOT NULL THEN
+    EXECUTE 'REVOKE ALL ON FUNCTION public.fn_guard_contact_authorized() FROM PUBLIC, anon, authenticated';
+  END IF;
   EXECUTE 'REVOKE ALL ON FUNCTION public.fn_guard_contact_authorized_insert() FROM PUBLIC, anon, authenticated';
-  EXECUTE 'DROP TRIGGER IF EXISTS trg_guard_contact_authorized_insert ON public.athlete_profiles';
-  EXECUTE $trg$
-    CREATE TRIGGER trg_guard_contact_authorized_insert
-      BEFORE INSERT ON public.athlete_profiles
-      FOR EACH ROW
-      EXECUTE FUNCTION public.fn_guard_contact_authorized_insert()
-  $trg$;
+  IF to_regclass('public.athlete_profiles') IS NOT NULL AND EXISTS (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'athlete_profiles' AND column_name = 'contact_authorized'
+  ) THEN
+    EXECUTE 'DROP TRIGGER IF EXISTS trg_guard_contact_authorized_insert ON public.athlete_profiles';
+    EXECUTE $trg$
+      CREATE TRIGGER trg_guard_contact_authorized_insert
+        BEFORE INSERT ON public.athlete_profiles
+        FOR EACH ROW
+        EXECUTE FUNCTION public.fn_guard_contact_authorized_insert()
+    $trg$;
+  ELSE
+    RAISE NOTICE 'contact_authorized absent on this schema; insert guard deferred';
+  END IF;
 END $$;
 
 DO $$
@@ -429,7 +459,8 @@ DECLARE
   col text;
 BEGIN
   IF to_regclass('public.users') IS NULL THEN
-    RAISE EXCEPTION 'users missing; refusing to skip PII and role lock';
+    RAISE NOTICE 'users absent on this schema; PII and role lock deferred';
+    RETURN;
   END IF;
 
   EXECUTE 'ALTER TABLE public.users ENABLE ROW LEVEL SECURITY';
@@ -453,14 +484,26 @@ BEGIN
     AND column_name = ANY (public_columns);
 
   IF array_length(present, 1) IS NULL THEN
-    RAISE EXCEPTION 'users has no public name columns';
+    RAISE NOTICE 'users has no public name columns; select stays revoked';
+    RETURN;
   END IF;
 
   SELECT string_agg(format('%I', column_name), ', ')
     INTO grant_list
   FROM unnest(present) AS column_name;
   EXECUTE format('GRANT SELECT (%s) ON TABLE public.users TO authenticated', grant_list);
-  EXECUTE 'GRANT UPDATE (first_name, last_name, phone) ON TABLE public.users TO authenticated';
+  SELECT coalesce(array_agg(column_name ORDER BY column_name), ARRAY[]::text[])
+    INTO present
+  FROM information_schema.columns
+  WHERE table_schema = 'public'
+    AND table_name = 'users'
+    AND column_name = ANY (ARRAY['first_name', 'last_name', 'phone']);
+  IF array_length(present, 1) IS NOT NULL THEN
+    SELECT string_agg(format('%I', column_name), ', ')
+      INTO grant_list
+    FROM unnest(present) AS column_name;
+    EXECUTE format('GRANT UPDATE (%s) ON TABLE public.users TO authenticated', grant_list);
+  END IF;
 
   EXECUTE 'DROP POLICY IF EXISTS "Users can view public user profiles" ON public.users';
   EXECUTE 'DROP POLICY IF EXISTS users_select_authenticated ON public.users';
@@ -472,20 +515,29 @@ BEGIN
       USING (true)
   $pol$;
 
-  EXECUTE $fn$
-    CREATE OR REPLACE FUNCTION public.users_own_contact()
-    RETURNS TABLE (email text, phone text, date_of_birth date)
-    LANGUAGE sql
-    SECURITY DEFINER
-    SET search_path = public, pg_temp
-    AS $body$
-      SELECT u.email, u.phone, u.date_of_birth
-      FROM public.users u
-      WHERE u.id = auth.uid()
-    $body$
-  $fn$;
-  EXECUTE 'REVOKE ALL ON FUNCTION public.users_own_contact() FROM PUBLIC, anon';
-  EXECUTE 'GRANT EXECUTE ON FUNCTION public.users_own_contact() TO authenticated';
+  IF (
+    SELECT count(*) FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'users'
+      AND column_name IN ('email', 'phone', 'date_of_birth')
+  ) = 3 THEN
+    EXECUTE $fn$
+      CREATE OR REPLACE FUNCTION public.users_own_contact()
+      RETURNS TABLE (email text, phone text, date_of_birth date)
+      LANGUAGE sql
+      SECURITY DEFINER
+      SET search_path = public, pg_temp
+      AS $body$
+        SELECT u.email, u.phone, u.date_of_birth
+        FROM public.users u
+        WHERE u.id = auth.uid()
+      $body$
+    $fn$;
+    EXECUTE 'REVOKE ALL ON FUNCTION public.users_own_contact() FROM PUBLIC, anon';
+    EXECUTE 'GRANT EXECUTE ON FUNCTION public.users_own_contact() TO authenticated';
+  ELSE
+    RAISE NOTICE 'users contact columns absent on this schema; own-contact function deferred';
+  END IF;
 END $$;
 
 -- Rollback notes (operator, after merge; do not apply this migration live from the PR):
