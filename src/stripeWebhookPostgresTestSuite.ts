@@ -415,10 +415,126 @@ async function main(): Promise<void> {
       },
     });
     const transferBody = await transferPortal.json() as { outcome?: string; error?: string };
+    const transferPortalEvent = runPsql(psql, port, "gg_webhook", "SELECT coalesce(apply_status, '') FROM public.rallysafe_stripe_events WHERE event_id = 'evt-handler-transfer-portal';");
     check(
-      "transfer.created is bound to the RallySafe release gate",
-      transferPortal.status === 200 && (transferBody.outcome?.includes("TRANSFER_PORTAL_LOCK") ?? false),
-      `${transferPortal.status} ${transferBody.outcome ?? ""}`,
+      "transfer.created transient portal lock is retryable not terminal",
+      transferPortal.status === 503 &&
+        (transferBody.error?.includes("TRANSFER_PORTAL_LOCK") ?? false) &&
+        transferPortalEvent.output.trim() !== "applied",
+      `${transferPortal.status} ${transferBody.error ?? ""} ${transferPortalEvent.output.trim()}`,
+    );
+
+    // Transient then success: same event id applies exactly once after the lock clears.
+    runPsql(
+      psql,
+      port,
+      "gg_webhook",
+      "UPDATE public.rallysafe_escrow_campaigns SET athlete_in_transfer_portal = FALSE WHERE campaign_id = 'cmp-mismatch';",
+    );
+    const transferPortalRetry = await postEvent({
+      id: "evt-handler-transfer-portal",
+      type: "transfer.created",
+      livemode: false,
+      data: {
+        object: {
+          metadata: { campaignId: "cmp-mismatch" },
+          amount: 250000,
+          currency: "usd",
+        },
+      },
+    });
+    const transferPortalRetryBody = await transferPortalRetry.json() as { outcome?: string };
+    const transferPortalRetryRow = runPsql(
+      psql,
+      port,
+      "gg_webhook",
+      "SELECT stripe_milestone_verified::text || ':' || apply_status FROM public.rallysafe_escrow_campaigns c JOIN public.rallysafe_stripe_events e ON e.event_id = 'evt-handler-transfer-portal' WHERE c.campaign_id = 'cmp-mismatch';",
+    );
+    check(
+      "transient portal lock then success applies the milestone once",
+      transferPortalRetry.status === 200 &&
+        transferPortalRetryBody.outcome !== "REPLAY_IGNORED" &&
+        transferPortalRetryRow.output.trim() === "true:applied",
+      `${transferPortalRetry.status} ${transferPortalRetryBody.outcome ?? ""} ${transferPortalRetryRow.output.trim()}`,
+    );
+    const transferPortalReplay = await postEvent({
+      id: "evt-handler-transfer-portal",
+      type: "transfer.created",
+      livemode: false,
+      data: {
+        object: {
+          metadata: { campaignId: "cmp-mismatch" },
+          amount: 250000,
+          currency: "usd",
+        },
+      },
+    });
+    const transferPortalReplayBody = await transferPortalReplay.json() as { outcome?: string };
+    check(
+      "successful transfer.created replay stays applied once",
+      transferPortalReplay.status === 200 && transferPortalReplayBody.outcome === "REPLAY_IGNORED",
+      `${transferPortalReplay.status} ${transferPortalReplayBody.outcome ?? ""}`,
+    );
+
+    // Terminal gate stays terminal: wrong plane marks applied; clearing later cannot reclaim the event.
+    runPsql(
+      psql,
+      port,
+      "gg_webhook",
+      "UPDATE public.rallysafe_escrow_campaigns SET athlete_in_transfer_portal = FALSE, escrow_status = 'FUNDED', clearinghouse_status = 'CLEARED', stripe_milestone_verified = FALSE, regulatory_plane = 'INSTITUTIONAL_CAPS' WHERE campaign_id = 'cmp-lease';",
+    );
+    const transferTerminal = await postEvent({
+      id: "evt-handler-transfer-terminal",
+      type: "transfer.created",
+      livemode: false,
+      data: {
+        object: {
+          metadata: { campaignId: "cmp-lease" },
+          amount: 250000,
+          currency: "usd",
+        },
+      },
+    });
+    const transferTerminalBody = await transferTerminal.json() as { outcome?: string; error?: string };
+    const transferTerminalEvent = runPsql(psql, port, "gg_webhook", "SELECT apply_status FROM public.rallysafe_stripe_events WHERE event_id = 'evt-handler-transfer-terminal';");
+    check(
+      "transfer.created wrong-plane refusal is terminal",
+      transferTerminal.status === 200 &&
+        (transferTerminalBody.outcome?.includes("WRONG_REGULATORY_PLANE") ?? false) &&
+        transferTerminalEvent.output.trim() === "applied",
+      `${transferTerminal.status} ${transferTerminalBody.outcome ?? ""} ${transferTerminalEvent.output.trim()}`,
+    );
+    runPsql(
+      psql,
+      port,
+      "gg_webhook",
+      "UPDATE public.rallysafe_escrow_campaigns SET regulatory_plane = 'THIRD_PARTY_NIL_GO' WHERE campaign_id = 'cmp-lease';",
+    );
+    const transferTerminalReplay = await postEvent({
+      id: "evt-handler-transfer-terminal",
+      type: "transfer.created",
+      livemode: false,
+      data: {
+        object: {
+          metadata: { campaignId: "cmp-lease" },
+          amount: 250000,
+          currency: "usd",
+        },
+      },
+    });
+    const transferTerminalReplayBody = await transferTerminalReplay.json() as { outcome?: string };
+    const transferTerminalMilestone = runPsql(
+      psql,
+      port,
+      "gg_webhook",
+      "SELECT stripe_milestone_verified::text FROM public.rallysafe_escrow_campaigns WHERE campaign_id = 'cmp-lease';",
+    );
+    check(
+      "terminal transfer.created refusal stays terminal after the plane clears",
+      transferTerminalReplay.status === 200 &&
+        transferTerminalReplayBody.outcome === "REPLAY_IGNORED" &&
+        transferTerminalMilestone.output.trim() === "false",
+      `${transferTerminalReplay.status} ${transferTerminalReplayBody.outcome ?? ""} ${transferTerminalMilestone.output.trim()}`,
     );
     const grantProbe = runAsRole(
       psql,

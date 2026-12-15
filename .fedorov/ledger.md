@@ -27,6 +27,7 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 | 2026-12-15 | Claim without lease, Date.now campaign ids, and fixture-dead messaging | security | integration | Active |
 | 2026-12-15 | Schools locks ignored, FBS-only periods, unbound transfer.created | security | integration | Active |
 | 2026-12-15 | CSV schools self-lock, lock-id bypass, stale consent age, unfunded transfer terminal | security | integration | Active |
+| 2026-12-15 | Transient release-gate terminalized transfer.created | security | integration | Active |
 
 ## Entries
 
@@ -329,3 +330,18 @@ Also cross-check root [`MISTAKE_LEDGER.md`](../MISTAKE_LEDGER.md).
 - Recurrence Count: 1
 - Status: Active
 - Audit: 2026-12-15, Jonathan, NACHO round-11. Do not merge. Do not apply live.
+
+## [2026-12-15] Transient release-gate terminalized transfer.created
+
+- Category: security
+- Persona: integration
+- File(s): `server.ts`, `src/lib/rallySafeReleaseGate.ts`, `src/stripeWebhookPostgresTestSuite.ts`, `src/rallySafeClearinghouseTestSuite.ts`
+- Root Cause: `transfer.created` called `finishTerminal` for every `canReleaseNilEscrow` refusal, so CSC_PENDING/CSC_FLAGGED/TRANSFER_PORTAL_LOCK marked the Stripe event applied (HTTP 200). Stripe never redelivered; a later clear left REPLAY_IGNORED and the milestone proof was lost.
+- Patch: `isTransientReleaseGateCode` routes CSC/portal (and CSC_NOT_CLEARED) refusals through `failRetryable`. Explicit terminal states (wrong plane, already released) still `finishTerminal`.
+- Red Test: Portal-locked FUNDED campaign returned 200/`applied`; clearing the lock and resending was REPLAY_IGNORED with milestone still false.
+- Green Test: `stripeWebhookPostgresTestSuite` — transient portal 503 not applied → clear → same event applies once → replay REPLAY_IGNORED; wrong-plane terminal stays terminal after plane clears.
+- Regression Guard: `test:stripe-webhook` / postgres suite + clearinghouse transient/terminal asserts.
+- Residual Risk: Backlog below P0 unchanged. Do not merge. Do not apply live.
+- Recurrence Count: 1
+- Status: Active
+- Audit: 2026-12-15, Jonathan, NACHO round-11 final P0. Do not merge. Do not apply live.

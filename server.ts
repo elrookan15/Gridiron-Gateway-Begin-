@@ -42,7 +42,7 @@ import type {
   NilEscrowCampaign,
   NilRegulatoryPlane,
 } from "./src/types";
-import { canReleaseNilEscrow } from "./src/lib/rallySafeReleaseGate";
+import { canReleaseNilEscrow, isTransientReleaseGateCode } from "./src/lib/rallySafeReleaseGate";
 import { verifySupabaseAccessToken } from "./src/lib/supabaseJwt";
 import {
   auditRowsForSchool,
@@ -2002,6 +2002,13 @@ app.post("/api/v1/rallysafe/webhooks/stripe", verifyStripeWebhook, async (req, r
         stripeMilestoneVerified: true,
       });
       if (!releaseGate.ok) {
+        // Transient CSC/portal blocks must stay retryable — marking applied loses the proof forever.
+        if (isTransientReleaseGateCode(releaseGate.code)) {
+          return failRetryable(
+            `TRANSFER_RELEASE_BLOCKED_${releaseGate.code}`,
+            "transfer.created release gate is temporarily blocked; Stripe should retry.",
+          );
+        }
         return finishTerminal(
           `TRANSFER_RELEASE_BLOCKED_${releaseGate.code}`,
           releaseGate.code,

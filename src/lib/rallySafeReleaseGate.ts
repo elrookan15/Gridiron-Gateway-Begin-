@@ -14,6 +14,21 @@ export type RallySafeReleaseDecision =
   | { ok: false; code: RallySafeReleaseDenialCode };
 
 /**
+ * Gate refusals that can clear later. Webhook transfer.created must not mark
+ * these applied — Stripe must redeliver once CSC/portal state clears.
+ */
+const TRANSIENT_RELEASE_GATE_CODES: ReadonlySet<RallySafeReleaseDenialCode> = new Set([
+  "CSC_PENDING",
+  "CSC_FLAGGED",
+  "CSC_NOT_CLEARED",
+  "TRANSFER_PORTAL_LOCK",
+]);
+
+export function isTransientReleaseGateCode(code: RallySafeReleaseDenialCode): boolean {
+  return TRANSIENT_RELEASE_GATE_CODES.has(code);
+}
+
+/**
  * Fail-closed escrow release predicate.
  * CLEARED + HMAC-verified milestone + not in portal + NIL Go plane.
  * Client UI may hide the button; this gate is the authority.
